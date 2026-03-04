@@ -1,18 +1,19 @@
-# Module 1: Celery Architecture & Message Flow
+# Module 2: Worker Internals & Concurrency
 
 ## 🎯 Learning Objective
-Understand how Celery moves messages through the system, what happens when `.delay()` is called, and how Redis manages queues and state.
+Deeply understand how Celery workers execute tasks using concurrency pools (prefork), how `prefetch_multiplier` causes starvation, and how task acknowledgment timing (`acks_late`) determines reliability.
 
 ## 📊 Theory Slides Content
-- **Producer-Broker-Worker Flow**: Django (Producer) sends messages to Redis (Broker), which distributes them to Celery (Worker).
-- **Serialization**: Data must be serialized (JSON is safest) to travel over the wire. Never use `pickle`.
-- **Redis List Operations**: Queues in Redis are just Lists. Producers `LPUSH`, Workers `BRPOP`.
-- **Task States**: PENDING (waiting in queue), STARTED (worker grabbed it), RETRY (failed, waiting to retry), FAILURE (crashed permanently), SUCCESS (done).
-- **Result Backend**: Where the final return value or error traceback is stored (usually Redis DB 1). Stored as an expiring key (TTL).
+- **Prefork Pool**: The default concurrency model. A master process forks `N` child processes (usually `N = CPU cores`). Each child handles one task at a time.
+- **Prefetch Multiplier**: Controls how many tasks a worker pulls from Redis into memory *in advance*. Default is 4.
+- **Task Starvation**: If a worker prefetches 4 tasks, and task 1 takes an hour, tasks 2, 3, and 4 are invisible to other idle workers and are stuck waiting.
+- **Acknowledgment (ACK)**: When does the worker tell Redis "I am done"? Default (`acks_early`) is when the task is *received*. Safe mode (`acks_late`) is when the task *finishes*.
+- **Visibility Timeout**: If a task takes longer than this timeout to be ACK'd, Redis assumes the worker crashed and re-queues the task, potentially causing duplicate executions.
 
 ## 🧠 Deep Dive Instructor Notes
-Celery is not "async Python"—it is a distributed message queueing system. Calling `.delay()` does not run code in the background of the Django process; it serializes a message containing the function path, arguments, and a unique UUID, then pushes that string to a Redis List via a socket. The worker is a separate process listening to that socket. If the worker isn't running, messages just accumulate in Redis. 
-Redis uses `BRPOPLPUSH` (or similar atomic moves) to fetch tasks safely, ensuring that if a worker crashes mid-task, the visibility timeout can re-queue it. 
+The most dangerous default in Celery is `CELERYD_PREFETCH_MULTIPLIER = 4` combined with `acks_early`. 
+If you have 1 worker with 1 concurrency, it takes 1 task to run and stores 3 in memory. If that worker crashes, the 3 pre-fetched tasks are immediately wiped from memory. Because of `acks_early`, Redis already deleted them from the queue. You just silently lost 3 tasks.
+If you use `acks_late=True` and `prefetch_multiplier=1`, tasks stay in Redis until they are successfully executed. If the worker crashes, the `visibility_timeout` will ensure another worker eventually picks them up. 
 
 ## 💻 Code Implementation
 **Path:** `demo/tasks.py`
@@ -23,86 +24,106 @@ from celery import shared_task
 
 logger = logging.getLogger(__name__)
 
-@shared_task(bind=True)
-def process_data_basic(self, data_id: int):
-    """
-    A basic task simulating work, allowing us to trace it in Redis.
-    """
-    logger.info(f"Starting task {self.request.id} for data_id {data_id}")
-    time.sleep(2)  # Simulate some processing time
-    logger.info(f"Completed task {self.request.id} for data_id {data_id}")
-    return {"data_id": data_id, "status": "processed"}
+@shared_task(bind=True, acks_late=True)
+def short_task(self, task_id: int):
+    logger.info(f"🟢 Starting SHORT task {task_id}")
+    time.sleep(1)
+    logger.info(f"🟢 Completed SHORT task {task_id}")
+    return task_id
+
+@shared_task(bind=True, acks_late=True)
+def long_task(self, task_id: int):
+    logger.info(f"🔴 Starting LONG task {task_id} (will take 60s)")
+    for i in range(60):
+        time.sleep(1)
+        if i % 10 == 0:
+            logger.info(f"🔴 LONG task {task_id} running... {i}s")
+    logger.info(f"🔴 Completed LONG task {task_id}")
+    return task_id
 ```
 
-**Path:** `scripts/trace_redis.sh`
+**Path:** `scripts/kill_worker.sh`
 ```bash
 #!/bin/bash
-echo "Monitoring Redis commands..."
-echo "Run this in one terminal while submitting tasks in another."
-docker-compose exec redis redis-cli MONITOR | grep -E "celery|task|BRPOP|LPUSH|SET"
+echo "Finding the worker container ID..."
+CONTAINER_ID=$(docker-compose ps -q worker)
+
+if [ -z "$CONTAINER_ID" ]; then
+    echo "Worker is not running!"
+    exit 1
+fi
+
+echo "Killing worker container (SIGKILL)..."
+docker kill $CONTAINER_ID
+echo "Worker killed. Check the queue using Flower or Redis monitor to see task recovery."
 ```
 
 ## 🐳 Docker Commands to Run
 ```bash
-# Start the infrastructure
-make up
+# Start Celery with specific prefetch settings
+# By default, we use prefetch=4 (the dangerous default) to show the bug.
+docker-compose run -e CELERYD_PREFETCH_MULTIPLIER=4 worker celery -A core worker -c 1 --loglevel=info
 
-# Tail the worker logs
-make logs
+# To fix the starvation issue:
+docker-compose run -e CELERYD_PREFETCH_MULTIPLIER=1 worker celery -A core worker -c 1 --loglevel=info
 ```
 
 ## 🔬 Hands-On Lab Steps
-1. Start the Docker environment: `make up`
-2. Open a terminal and run the Redis monitor script: `bash scripts/trace_redis.sh`
-3. Stop the worker container: `docker-compose stop worker`
-4. Open a Django shell: `make shell` and run `python manage.py shell`
-5. Enqueue 10 tasks: 
+1. Stop any currently running workers: `make down` then `docker-compose up -d redis web flower`
+2. Open a worker terminal using the default (bad) settings:
+   `docker-compose run set -e CELERYD_PREFETCH_MULTIPLIER=4 worker celery -A core worker -c 1 --loglevel=info`
+3. In a Django shell, queue 1 long task and 5 short tasks:
    ```python
-   from demo.tasks import process_data_basic
-   for i in range(10): process_data_basic.delay(i)
+   from demo.tasks import long_task, short_task
+   long_task.delay(1)
+   for i in range(5): short_task.delay(i)
    ```
-6. Inspect Redis manually using `docker-compose exec redis redis-cli KEYS *`
-7. Restart the worker: `docker-compose start worker`
-8. Observe the task execution order (FIFO) in the worker logs.
+4. Look at Flower (`localhost:5555`) or the Redis queue. Notice that the short tasks are missing from the queue but aren't executing! They are starved, sitting in the worker's memory.
+5. Exit the worker terminal. Start a NEW worker terminal with `PREFETCH_MULTIPLIER=1`.
+6. Repeat the job submission. Now, open a second worker terminal. Notice how the second worker instantly picks up the short tasks!
 
 ## 🧪 At Least 3 Test Cases
-1. **Producer Connectivity**: Can Django connect to Redis? (Verify `LPUSH` in Redis monitor).
-2. **Worker Consumption**: Does the worker consume tasks in order? (Verify logs show 0 through 9 sequentially).
-3. **Serialization verification**: Does the task message appear as valid JSON in Redis? (Verify payload using `redis-cli LINDEX celery 0`).
+1. **Prefetch Starvation**: Submitting a 60s task followed by a 1s task to a single worker with `prefetch=4`. The 1s task should wait 60s.
+2. **Prefetch Fair Balancing**: Submitting the same workload with `prefetch=1` and two workers. The second worker should instantly execute the 1s task.
+3. **Acknowledgment Testing**: Killing a worker mid-execution when `acks_late=True`. The task should return to the queue and be re-executed by a restarted worker.
 
 ## 💥 1 Failure Simulation Scenario
-**Kill Redis Mid-Processing**
-1. Enqueue 5 slow tasks.
-2. While the worker is processing task 2, stop Redis: `docker-compose stop redis`
-3. Observe the worker's behavior in `make logs`. It will finish the current task, then fail to `SET` the result backend, throwing connection errors.
+**Kill Worker Mid-Task**
+1. Ensure your worker is running with `PREFETCH_MULTIPLIER=1`.
+2. Enqueue `long_task.delay(99)`.
+3. Wait 10 seconds, then run `bash scripts/kill_worker.sh` in a separate terminal.
+4. Restart the worker.
+5. Observe the worker instantly picking up `LONG task 99` again from the beginning, because it was never ACK'd.
 
 ## 📝 Expected Logs / Terminal Output
-**Redis Monitor**
+**Worker Killed Mid-Task**
 ```text
-1678901234.123 [0 172.18.0.3:54321] "LPUSH" "celery" "{\"body\": \"W1sxXSwge30sIHsi...\"..."
-1678901234.456 [0 172.18.0.4:12345] "BRPOP" "celery" "1"
-1678901236.460 [1 172.18.0.4:12345] "SET" "celery-task-meta-abc-123" "{\"status\": \"SUCCESS\"..." "EX" "3600"
+[INFO/ForkPoolWorker-1] 🔴 Starting LONG task 99 (will take 60s)
+[INFO/ForkPoolWorker-1] 🔴 LONG task 99 running... 0s
+[INFO/ForkPoolWorker-1] 🔴 LONG task 99 running... 10s
+Killed
 ```
-
-**Worker Logs**
+*(Worker restarts)*
 ```text
-[INFO/MainProcess] Task demo.tasks.process_data_basic[abc-123] received
-[INFO/ForkPoolWorker-1] Starting task abc-123 for data_id 1
-[INFO/ForkPoolWorker-1] Completed task abc-123 for data_id 1
-[INFO/ForkPoolWorker-1] Task demo.tasks.process_data_basic[abc-123] succeeded in 2.01s
+[INFO/MainProcess] celery@worker ready.
+[INFO/ForkPoolWorker-1] 🔴 Starting LONG task 99 (will take 60s)
 ```
 
 ## 🔍 Explanation of WHY behavior happens
-When the worker is stopped, Django's `.delay()` succeeds immediately because it only has to talk to Redis (which is extremely fast). Redis stores the messages in memory queue `celery`. When the worker comes back up, its pre-fork pool aggressively calls `BRPOP` and drains the queue. If Redis dies mid-task, the worker's connection drops, causing `redis.exceptions.ConnectionError` when it attempts to store the result, meaning the result is lost even though the work was done.
+When `acks_late` is enabled, the worker does not send an acknowledgment to Redis until the python function `return`s successfully. Redis tracks the task in an "unacked" state. If the TCP connection to the worker drops abruptly (e.g., OOMKilled or `SIGKILL`), Redis notices the disconnect and moves the task back to the `celery` list. When the worker process boots back up, it receives the task again. 
 
 ## ⚠️ Production Risk Explanation
-The default serialization format used to be `pickle`. If unvalidated data is unpickled by the worker, it allows remote code execution (RCE). A compromised Redis instance could send malicious payloads to workers, taking over your entire infrastructure. Also, storing results indefinitely without a TTL causes Redis memory to fill up, eventually bringing the broker down.
+If you do not use `acks_late=True` and your Kubernetes pod gets `OOMKilled` or evicted, any task currently executing is gone forever. If you use `prefetch=4` (the default) on a mixed workload queue, one low-priority long background task will pull 4 high-priority fast tasks into its local memory and block them from running for hours.
 
 ## 🛠️ Production-Grade Fix
-Ensure `CELERY_TASK_SERIALIZER = 'json'` and `CELERY_ACCEPT_CONTENT = ['json']` are explicitly set. Always configure `CELERY_RESULT_EXPIRES = 3600` (or similar) so Redis automatically deletes old result keys before they cause an Out-Of-Memory (OOM) crash.
+Add these to `settings.py` for all Celery instances:
+```python
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERYD_PREFETCH_MULTIPLIER = 1
+```
 
 ## ✅ Real-World Checklist
-- [x] Result backend has a TTL (expiration) configured.
-- [x] Result backend uses a separate database index (`/1`) from the broker (`/0`).
-- [x] Application only accepts JSON payloads.
-- [x] Infrastructure monitoring alerts if Redis connection is lost.
+- [x] Global prefetch multiplier is set to 1.
+- [x] All tasks inherently use `acks_late=True`.
+- [x] Tasks are designed to safely run a second time if the worker crashes mid-execution (Idempotency).
