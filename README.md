@@ -11,7 +11,7 @@ Understand why distributed systems are fundamentally un-debuggable without stric
 - **The Silent Failure**: If a task hangs forever (e.g., API call without a timeout), no exception is thrown. Active monitoring and timeouts are the only way to detect and recover from this.
 
 ## 🧠 Deep Dive Instructor Notes
-Instructors should focus heavily on the difference between debugging locally and operating in production. Locally, you look at `docker-compose logs`. In production with 50 worker pods executing 30,000 tasks an hour, `kubectl logs` is impossible to read. 
+Instructors should focus heavily on the difference between debugging locally and operating in production. Locally, you look at `docker compose logs`. In production with 50 worker pods executing 30,000 tasks an hour, `kubectl logs` is impossible to read. 
 Setting your Python loggers to output JSON is the single highest ROI DevOps task you can do. It allows you to build a Datadog graph of `avg(celery.task.latency) by task_name`, which is impossible with string logs.
 Flower is crucial for *operational* checks (e.g., "Why did my deploy just kill the critical queue?"). Exposing it on port 5555 securely (with basic auth) is mandatory.
 
@@ -71,10 +71,10 @@ def simulate_stuck_worker():
 make up
 
 # Check logs to see JSON formatted output
-docker-compose logs -f worker
+docker compose logs -f worker
 
 # Simulate stuck task
-docker-compose run web uv run python manage.py shell -c "from scripts.sim_stuck import simulate_stuck_worker; simulate_stuck_worker()"
+docker compose run web uv run python manage.py shell -c "from scripts.sim_stuck import simulate_stuck_worker; simulate_stuck_worker()"
 ```
 
 ## 🔬 Hands-On Lab Steps
@@ -83,7 +83,7 @@ docker-compose run web uv run python manage.py shell -c "from scripts.sim_stuck 
 3. Click on the **Workers** tab. Verify your worker is online and has available concurrency slots.
 4. Go back to your terminal and watch logs: `make logs`.
 5. Notice how all the Celery logs are now written perfectly as JSON dictionaries! This allows logging providers to treat every log line as a queryable database row.
-6. Run the script: `docker-compose run web uv run python manage.py shell -c "from scripts.sim_stuck import simulate_stuck_worker; simulate_stuck_worker()"`
+6. Run the script: `docker compose run web uv run python manage.py shell -c "from scripts.sim_stuck import simulate_stuck_worker; simulate_stuck_worker()"`
 7. Go to the **Tasks** tab in Flower. Notice the task is permanently stuck in `STARTED` state.
 8. Go to the **Workers** tab. Notice the `Active Tasks` metric shows `1`, forever. Your worker has been hijacked!
 
