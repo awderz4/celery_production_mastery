@@ -5,25 +5,19 @@ from celery import shared_task
 logger = logging.getLogger(__name__)
 
 @shared_task(bind=True)
-def send_email(self, email_address: str):
+def hourly_report_generator(self, user_id: int):
     """
-    Lightweight, fast task.
-    In a real app, this sends an email via an external API.
+    Simulates a generated scheduled report for a user.
     """
-    logger.info(f"📧 Sending email to {email_address}...")
-    time.sleep(0.5)  # Fast task
-    logger.info(f"📧 Email sent to {email_address}!")
-    return {"status": "sent", "to": email_address}
+    logger.info(f"📊 [user={user_id}] Generating scheduled report...")
+    time.sleep(1)
+    logger.info(f"📊 [user={user_id}] Report generated successfully!")
+    return {"status": "success", "user_id": user_id}
 
 @shared_task(bind=True)
-def process_csv(self, file_id: int):
+def heartbeat_task(self):
     """
-    Heavy, CPU-bound task.
-    In a real app, this parses a 100MB CSV file.
+    Runs extremely frequently to prove Beat is working.
     """
-    logger.info(f"💾 Abstracting 100MB CSV {file_id}...")
-    for i in range(10):
-        time.sleep(2)  # Takes 20 seconds total
-        logger.info(f"💾 CSV {file_id} - {i*10}% parsed")
-    logger.info(f"💾 CSV {file_id} parsing complete.")
-    return {"status": "parsed", "file_id": file_id}
+    logger.info("❤️  Beat heartbeat...")
+    return {"status": "alive"}

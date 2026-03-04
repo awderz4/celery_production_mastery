@@ -155,3 +155,7 @@ CELERY_TASK_ROUTES = {
     'demo.tasks.send_email':  {'queue': 'notifications'},
     'demo.tasks.process_csv': {'queue': 'imports'},
 }
+
+# Celery Beat Config
+CELERY_BEAT_SCHEDULER = 'django_celery_beat.schedulers:DatabaseScheduler'
+CELERY_BEAT_MAX_LOOP_INTERVAL = 30
