@@ -130,3 +130,12 @@ CELERY_ACCEPT_CONTENT = ['json']
 
 CELERY_TIMEZONE = 'UTC'
 CELERY_ENABLE_UTC = True
+
+# Celery Once Config
+ONCE = {
+    'backend': 'celery_once.backends.Redis',
+    'settings': {
+        'default_timeout': 3600,
+        'url': CELERY_BROKER_URL,
+    }
+}
