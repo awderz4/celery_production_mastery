@@ -67,7 +67,7 @@ spec:
 make up
 
 # Simulate a Kubernetes Liveness probe failure
-docker compose exec worker celery -A core inspect ping -d celery@worker
+docker compose exec worker uv run celery -A core inspect ping -d celery@worker
 ```
 
 ## 🔬 Hands-On Lab Steps
