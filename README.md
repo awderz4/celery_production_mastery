@@ -71,10 +71,10 @@ if __name__ == "__main__":
 make up
 
 # Run BAD simulation
-docker-compose run web uv run python manage.py shell -c "from scripts.simulate_storm import simulate_retry_storm; import sys; sys.argv=['', 'bad']; simulate_retry_storm()"
+docker compose run web uv run python manage.py shell -c "from scripts.simulate_storm import simulate_retry_storm; import sys; sys.argv=['', 'bad']; simulate_retry_storm()"
 
 # Run GOOD simulation
-docker-compose run web uv run python manage.py shell -c "from scripts.simulate_storm import simulate_retry_storm; import sys; sys.argv=['', 'good']; simulate_retry_storm()"
+docker compose run web uv run python manage.py shell -c "from scripts.simulate_storm import simulate_retry_storm; import sys; sys.argv=['', 'good']; simulate_retry_storm()"
 ```
 
 ## 🔬 Hands-On Lab Steps
@@ -82,7 +82,7 @@ docker-compose run web uv run python manage.py shell -c "from scripts.simulate_s
 2. Notice the `flaky_task_no_limits` has no `max_retries` and no `countdown`.
 3. Run the bad simulation: `sys.argv=['', 'bad']; simulate_retry_storm()`
 4. Watch the terminal explode. 100 tasks instantly enter an incredibly fast, noisy retry loop. You have successfully created a self-inflicted DDoS attack.
-5. Stop the worker (`make down`), flush Redis (`docker-compose exec redis redis-cli FLUSHALL`) to clear the infinite loop.
+5. Stop the worker (`make down`), flush Redis (`docker compose exec redis redis-cli FLUSHALL`) to clear the infinite loop.
 6. Start the environment again.
 7. Run the good simulation: `sys.argv=['', 'good']; simulate_retry_storm()`
 8. Observe the logs. It's calm. Tasks fail, but instead of immediately retrying, they sleep for 1s, then 2.1s, then 4.5s... giving the API time to recover. The load is spread out.
