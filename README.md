@@ -59,31 +59,31 @@ make migrate
 make up
 
 # Watch beat logs
-docker-compose logs -f beat
+docker compose logs -f beat
 
 # Run the script to inject a schedule into the DB
-docker-compose run web uv run python manage.py shell -c "from scripts.dynamic_schedule import setup_dynamic_schedules; setup_dynamic_schedules()"
+docker compose run web uv run python manage.py shell -c "from scripts.dynamic_schedule import setup_dynamic_schedules; setup_dynamic_schedules()"
 ```
 
 ## 🔬 Hands-On Lab Steps
-1. Bring the environment up (`make up`) and verify `beat` is running: `docker-compose ps`
+1. Bring the environment up (`make up`) and verify `beat` is running: `docker compose ps`
 2. Open a terminal and tail the worker logs: `make logs`
 3. Notice that no periodic tasks are currently executing.
 4. Run the seed script to programmatically create DB rows for the `PeriodicTask` model:
-   `docker-compose run web uv run python manage.py shell -c "from scripts.dynamic_schedule import setup_dynamic_schedules; setup_dynamic_schedules()"`
-5. Watch the `beat` logs (`docker-compose logs -f beat`). Within 30 seconds (due to `CELERY_BEAT_MAX_LOOP_INTERVAL`), Beat will detect the new database rows and alter its memory heap.
+   `docker compose run web uv run python manage.py shell -c "from scripts.dynamic_schedule import setup_dynamic_schedules; setup_dynamic_schedules()"`
+5. Watch the `beat` logs (`docker compose logs -f beat`). Within 30 seconds (due to `CELERY_BEAT_MAX_LOOP_INTERVAL`), Beat will detect the new database rows and alter its memory heap.
 6. Watch the `worker` logs. You should see the `❤️  Beat heartbeat...` executing exactly every 10 seconds.
 
 ## 🧪 At Least 3 Test Cases
 1. **Dynamic Addition**: Add a schedule via the ORM script and verify the worker starts executing it without restarting the Celery infrastructure.
-2. **Missing Runs Check**: Stop Beat `docker-compose stop beat`, wait 30 seconds, start Beat `docker-compose start beat`. Verify that missing heartbeat tasks are skipped, they do not "catch up" blindly.
+2. **Missing Runs Check**: Stop Beat `docker compose stop beat`, wait 30 seconds, start Beat `docker compose start beat`. Verify that missing heartbeat tasks are skipped, they do not "catch up" blindly.
 3. **Singleton Verification**: Force two Beat instances to run and verify duplicate execution (Simulated in the failure scenario).
 
 ## 💥 1 Failure Simulation Scenario
 **Running 2 Beat Containers**
 1. Ensure your single beat container is running and the worker is processing heartbeats every 10 seconds.
 2. Force a second beat container to run bypassing Compose scales:
-   `docker-compose run -d beat`
+   `docker compose run -d beat`
 3. Watch the `worker` logs closely. Instead of one heartbeat every 10 seconds, you will see two heartbeats trigger on the exact same second.
 4. If this were a "Bill Customer" cron job, you just double-billed every customer.
 
