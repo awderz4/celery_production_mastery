@@ -81,6 +81,7 @@ docker compose run -e CELERYD_PREFETCH_MULTIPLIER=1 worker uv run celery -A core
 4. Look at Flower (`localhost:5555`) or the Redis queue. Notice that the short tasks are missing from the queue but aren't executing! They are starved, sitting in the worker's memory.
 5. Exit the worker terminal. Start a NEW worker terminal with `PREFETCH_MULTIPLIER=1`.
 6. Repeat the job submission. Now, open a second worker terminal. Notice how the second worker instantly picks up the short tasks!
+7. Now change concurrency to 2 and prefetch to 1 and observe the behavior.
 
 ## 🧪 At Least 3 Test Cases
 1. **Prefetch Starvation**: Submitting a 60s task followed by a 1s task to a single worker with `prefetch=4`. The 1s task should wait 60s.
