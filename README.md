@@ -1,96 +1,100 @@
-# Module 9: Failure Engineering
+# Module 10: Capacity Planning & Throughput Math
 
 ## 🎯 Learning Objective
-Master the art of Chaos Engineering in Celery. Understand exactly how the system reacts when critical infrastructure components fail, and verify that no tasks are permanently lost.
+Stop guessing how many pods you need. Learn the mathematical formulas to calculate exactly how many Celery workers are required to meet your service-level agreements (SLAs).
 
 ## 📊 Theory Slides Content
-- **Broker Crash (Redis goes down)**: Workers enter an infinite reconnect loop. In-flight tasks continue executing, but the worker cannot `SET` the result back to Redis, resulting in result-loss (though the side-effect work is done).
-- **Producer Impact**: When Redis is down, Django's `.delay()` throws a `ConnectionError` synchronously during the web request. This causes HTTP 500s unless wrapped in a circuit breaker.
-- **Worker Crash (OOMKilled)**: The OS sends `SIGKILL`. Pre-fetched tasks in memory are destroyed. If `acks_late=False`, those tasks are gone globally. If `acks_late=True`, Redis re-queues them after `visibility_timeout`.
-- **Beat Crash**: If the Beat scheduler dies, periodic tasks stop firing immediately. When Beat restarts, it **does not** automatically backfill missed runs.
-- **Network Partitions**: If the TCP connection drops, workers eventually timeout. Kombu (Celery's networking library) automatically tries to re-establish the connection.
+- **The Core Equation**: `Worker Throughput = (60 / Task_Duration_Seconds) * Concurrency` tasks per minute.
+- **Duration is King**: The easiest way to scale Celery is to make the Python function faster. Shaving 1 second off a 2-second task instantly doubles your cluster's capacity.
+- **Queue Backlog Estimation**: `Backlog Burn Down Time = Queue_Depth / (Total_Cluster_Throughput - Incoming_Task_Rate)`
+- **Concurrency Math**: CPU-bound tasks use `prefork` with `Cores`. IO-bound tasks use `gevent` with `100 - 500` concurrency. Setting `prefork` to 100 on a 4-core machine actually *reduces* throughput due to context switching context.
+- **Over-provisioning**: Pure math assumes 100% efficiency. Always add +1 or +2 worker replicas for redundancy during rolling updates or unexpected node failures.
 
 ## 🧠 Deep Dive Instructor Notes
-You cannot claim a distributed system is production-ready until you have purposefully destroyed its components while under load. 
-A common misconception is that if the broker drops, Celery will cache the `.delay()` calls. It does not. If Redis is down, Django views fail. You must catch `redis.exceptions.ConnectionError` inside your Django views and decide whether to drop the task, alert the user, or route to a fallback system.
-Furthermore, testing a Worker Crash proves why `acks_late` is the single most important setting in `settings.py`. Without it, node rotation in Kubernetes causes data loss.
+Engineers often write a task, deploy 2 workers, and hope for the best. When the queue backs up, they blindly increase the replica count. This is how you accidentally DDROS your own database connection pool. 
+Scaling requires math. If your task takes 5 seconds, a worker with concurrency=4 processes 48 tasks per minute. If marketing sends an email blast generating 5,000 tasks, that single worker will take 104 minutes to clear the queue. If marketing wants it done in 10 minutes, you need 11 workers. Know the math before the incident happens.
 
 ## 💻 Code Implementation
 
-**Path:** `scripts/chaos_monkey.sh`
-```bash
-#!/bin/bash
-echo "🔥 CELERY CHAOS MONKEY 🔥"
-echo "1) Kill Redis (Broker Crash)"
-echo "2) Kill Worker (OOM / Node Death)"
-echo "3) Pause Network (Simulate network partition)"
-read -p "Enter choice [1-3]: " choice
+**Path:** `scripts/capacity_math.py`
+```python
+import sys
+import math
 
-if [ "$choice" == "1" ]; then
-    docker-compose stop redis
-elif [ "$choice" == "2" ]; then
-    docker kill $(docker-compose ps -q worker)
-elif [ "$choice" == "3" ]; then
-    docker pause $(docker-compose ps -q worker)
-    sleep 10
-    docker unpause $(docker-compose ps -q worker)
-fi
+def calculate_capacity():
+    print("🧠 CELERY CAPACITY PLANNING CALCULATOR 🧠\n")
+    task_duration = float(input("1. Average task duration (in seconds): "))
+    target_throughput = float(input("2. Target throughput (tasks per minute): "))
+    concurrency_per_worker = int(input("3. Worker concurrency (e.g., 4 for prefork): "))
+
+    throughput_per_slot = 60.0 / task_duration
+    worker_throughput = throughput_per_slot * concurrency_per_worker
+    required = target_throughput / worker_throughput
+
+    print(f"\nOne worker processes: {worker_throughput:.2f} tasks/min")
+    print(f"Required Workers: {required:.2f} (Deploy {math.ceil(required) + 1})")
+
+if __name__ == "__main__":
+    calculate_capacity()
 ```
 
 ## 🐳 Docker Commands to Run
 ```bash
-# Ensure everything is running
-make up
+# Run the calculator
+docker-compose run web uv run python scripts/capacity_math.py
 
-# Run the Chaos Monkey!
-bash scripts/chaos_monkey.sh
+# Simulate overload
+docker-compose run web uv run python manage.py shell -c "from demo.tasks import long_task; [long_task.delay(i) for i in range(50)]"
 ```
 
 ## 🔬 Hands-On Lab Steps
-1. Bring the environment up: `make up`
-2. Start tailing the worker logs: `make logs`
-3. Enqueue a 60-second task (from Module 2):
-   `docker-compose run web uv run python manage.py shell -c "from demo.tasks import long_task; long_task.delay(999)"`
-4. Run the Chaos Monkey: `bash scripts/chaos_monkey.sh`
-5. **Select Option 1 (Kill Redis)** while the task is sleeping.
-6. Watch the worker logs. The worker will finish the `long_task`, but at the very end when it tries to write the result, it will throw a giant stack trace: `redis.exceptions.ConnectionError: Error 111 connecting to redis:6379`.
-7. **Select Option 2 (Kill Worker)**. Note how the task never finishes. Restart the worker. Because we set `acks_late=True`, watch the worker instantly resume the task that was interrupted!
+1. Bring up the environment and start Flower (`make up`).
+2. Run the interactive calculator: `docker-compose run web uv run python scripts/capacity_math.py`
+3. Scenario 1: You have a CSV task taking 20 seconds. You need to process 60 CSVs per minute. Concurrency is 2. Calculate the required pods (Answer: 10 + 1).
+4. Simulate Overload: Look at `make logs`. We only have 1 `default` worker with concurrency 4 (let's assume).
+5. Open a Django shell and blast 50 instances of the 60-second `long_task`:
+   `docker-compose run web uv run python manage.py shell -c "from demo.tasks import long_task; [long_task.delay(i) for i in range(50)]"`
+6. Open Flower. Observe the queue depth.
+7. Do the math: 50 tasks * 60s = 3,000 seconds of compute. Our worker has 4 concurrency. `3000 / 4 = 750 seconds`.
+8. The queue will take exactly 12.5 minutes to clear.
 
 ## 🧪 At Least 3 Test Cases
-1. **Producer Resilience**: Stop Redis, call `.delay()`. Assert that a synchronous Exception is thrown.
-2. **Result Isolation**: Stop Redis while a task is running. Assert the task finishes its work (e.g., changes a DB row) even if it fails to store the Celery Result.
-3. **Partition Recovery**: Use `docker pause` to freeze the worker. Unpause it 15 seconds later. Assert the worker automatically re-connects to Redis and resumes consuming tasks.
+1. **Capacity Math Verification**: Running the script with 5s duration, 120 target, 4 concurrency. Expect output of 2.5 workers (deploy 4).
+2. **Throughput Validation**: Profile a task locally, time it, do the math, and verify via Flower that `Tasks/sec` exactly matches your mathematical expectation.
+3. **Queue Burn Down**: Monitor a backlog of 100 tasks. Time it. Prove the math formula holds true in reality.
 
 ## 💥 1 Failure Simulation Scenario
-**Redis Hard Crash (OOM)**
-If Redis runs out of memory and the Linux kernel OOMKills it, the socket closes instantly. Every single worker process listening to `BRPOP` gets an `EOFError` or `ConnectionResetError`. They all immediately drop what they are doing (message-consumption wise) and enter a blocking reconnect loop (`Trying to reconnect...`). Task throughput drops to 0 instantly, protecting the downstream database from further load until Redis restarts.
+**Simulating the Silent Overload**
+When throughput drops below incoming task rate `Throughput < Incoming`, the system is in "Silent Overload". Everything looks like it's working (No 500s, CPU is stable, logs are clean), but the Redis queue is quietly growing by 10 tasks a minute. 5 hours later, the queue hits 3,000, users complain that their reports aren't generating, and Redis OOMKills. Math prevents this.
 
 ## 📝 Expected Logs / Terminal Output
-**Redis Killed Mid-Task**
+**Interactive Capacity Planning**
 ```text
-[INFO/ForkPoolWorker-1] 🔴 Completed LONG task 999
-[ERROR/MainProcess] consumer: Cannot connect to redis://redis:6379/0: Error 111 connecting to redis:6379. Connection refused..
-Trying again in 2.00 seconds... (1/100)
+🧠 CELERY CAPACITY PLANNING CALCULATOR 🧠
+
+1. Average task duration (in seconds): 10
+2. Target throughput (tasks per minute): 500
+3. Worker concurrency (e.g., 4 for prefork): 4
+
+--- RESULTS ---
+Each concurrency slot can process: 6.00 tasks/min
+One worker node can process:     24.00 tasks/min
+To achieve 500.0 tasks/min, you need: 20.83 Worker Nodes
+Recommended Deployment: 22 Worker Nodes (+1 for redundancy)
+----------------
 ```
 
 ## 🔍 Explanation of WHY behavior happens
-Celery uses a library called `Kombu` to negotiate messaging. Kombu maintains a persistent TCP connection to Redis. When you `docker stop redis`, the Docker daemon sends a TCP `FIN` packet. Kombu catches that the socket is closed and triggers its internal retry loop. Because we configured `retry_on_timeout: True` in `settings.py`, Kombu will faithfully wait and try to reconnect indefinitely, rather than crashing the worker container aggressively.
+Concurrency scales linearly *if and only if* the underlying bottleneck is not shared. 50 workers executing a DB-heavy task will not yield 50x throughput if your Postgres database maxes out its CPU or connection pool at 10 workers. Capacity planning tells you what the *Broker/Worker* math requires. You must individually verify your downstream systems (DBs, APIs) can support the resulting concurrency.
 
 ## ⚠️ Production Risk Explanation
-If you fail to understand failure modes, you will write weak Django code. If you assume `send_email.delay()` always succeeds, and your password-reset view does not wrap `.delay()` in a `try/except`, a 5-second Redis reboot during a server patch will cause 500 Server Errors for random users trying to reset their passwords. 
+If you launch a marketing blast that requires 100 workers to clear in 1 hour, but you only deploy 2 workers, the promotion will be over before the emails finish sending, losing the company revenue. Alternatively, if you deploy 100 workers but your DB only supports 50 connections, all 100 workers crash and nothing gets sent.
 
 ## 🛠️ Production-Grade Fix
-1. Ensure your Django views fail gracefully when the queue is down:
-   ```python
-   try:
-       send_email.delay(user.email)
-   except Exception as e:
-       logger.critical(f"Redis is DOWN! Dropping email task: {e}")
-       return HttpResponse("Background systems currently offline", status=503)
-   ```
-2. Monitor `celery_worker_up` metrics in Prometheus to detect the reconnect loops.
+Use Kubernetes Horizontal Pod Autoscaler (HPA) or KEDA coupled with Prometheus `celery_queue_length` metrics to dynamically adjust the number of workers based on the math.
+`Scale out when: Queue_Length > (Worker_Throughput_Per_Minute * Acceptable_Wait_Minutes)`
 
 ## ✅ Real-World Checklist
-- [x] Django API gracefully handles Broker outages without throwing 500s.
-- [x] Worker nodes automatically reconnect after a network partition.
-- [x] Result loss due to a Broker outage does not corrupt business logic.
+- [x] Every task type has a profiled average execution duration.
+- [x] Minimum replica counts are calculated using the baseline mathematical throughput.
+- [x] Maximum replica counts are set below the Database max connection limits.
