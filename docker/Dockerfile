@@ -1,12 +1,12 @@
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+﻿FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /app
 
-# Install netcat for entrypoint
-RUN apt-get update && apt-get install -y --no-install-recommends netcat-openbsd && rm -rf /var/lib/apt/lists/*
+# Install netcat and procps for entrypoint and monitoring
+RUN apt-get update && apt-get install -y --no-install-recommends netcat-openbsd procps && rm -rf /var/lib/apt/lists/*
 
 # Ensure uv binaries are in PATH
 ENV PATH="/root/.cargo/bin:$PATH"
