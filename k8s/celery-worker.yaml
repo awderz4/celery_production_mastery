@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: celery-worker-default
+  labels:
+    app: django-celery
+    component: worker-default
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: django-celery
+      component: worker-default
+  template:
+    metadata:
+      labels:
+        app: django-celery
+        component: worker-default
+    spec:
+      containers:
+      - name: worker
+        image: my-django-app:latest
+        command: ["celery", "-A", "core", "worker", "-Q", "default", "-c", "4", "--loglevel", "INFO"]
+        
+        # OOM Prevention
+        args:
+          - "--max-tasks-per-child=200"
+          - "--max-memory-per-child=400000"
+
+        # Production Healthchecks!
+        # requires `celery -A core inspect ping -d celery@$HOSTNAME`
+        startupProbe:
+          exec:
+            command: ["celery", "-A", "core", "inspect", "ping", "-d", "celery@${HOSTNAME}"]
+          initialDelaySeconds: 15
+          periodSeconds: 10
+          failureThreshold: 30
+        livenessProbe:
+          exec:
+            command: ["celery", "-A", "core", "inspect", "ping", "-d", "celery@${HOSTNAME}"]
+          initialDelaySeconds: 30
+          periodSeconds: 60
+          timeoutSeconds: 10
+          failureThreshold: 3
+
+        envFrom:
+        - configMapRef:
+            name: django-config
+        - secretRef:
+            name: django-secrets
+
+        # Hard memory limits
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "512Mi"
+          limits:
+            cpu: "1000m"
+            memory: "1024Mi"

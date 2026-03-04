@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: celery-beat
+  labels:
+    app: django-celery
+    component: beat
+spec:
+  # CRITICAL: Never run more than 1 replica of django-celery-beat
+  replicas: 1
+  
+  # CRITICAL: Recreate strategy ensures the old pod is killed BEFORE the new one starts,
+  # preventing split-brain overlapping execution
+  strategy:
+    type: Recreate
+    
+  selector:
+    matchLabels:
+      app: django-celery
+      component: beat
+  template:
+    metadata:
+      labels:
+        app: django-celery
+        component: beat
+    spec:
+      containers:
+      - name: beat
+        image: my-django-app:latest
+        command: ["celery", "-A", "core", "beat", "-l", "INFO", "--scheduler", "django_celery_beat.schedulers:DatabaseScheduler"]
+        
+        envFrom:
+        - configMapRef:
+            name: django-config
+        - secretRef:
+            name: django-secrets
+
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "200m"
+            memory: "512Mi"
