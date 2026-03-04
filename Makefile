@@ -1,8 +1,8 @@
 up:
-	docker compose up -d
+	docker compose up -d --build
 
 down:
-	docker compose down
+	docker compose down -v
 
 build:
 	docker compose build
@@ -14,4 +14,4 @@ shell:
 	docker compose exec web bash
 
 migrate:
-	docker compose exec web uv run manage.py migrate
+	docker compose exec web uv run manage.py makemigrations && docker compose exec web uv run manage.py migrate
