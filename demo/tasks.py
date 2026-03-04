@@ -4,22 +4,26 @@ from celery import shared_task
 
 logger = logging.getLogger(__name__)
 
-# ARTIFICIAL MEMORY LEAK
-# In production, this happens when using global variables, caching ORM objects
-# without clearing them, or using libraries that leak C-level memory (like some image processors).
-_leaked_memory = []
+@shared_task(bind=True)
+def send_email(self, email_address: str):
+    """
+    Lightweight, fast task.
+    In a real app, this sends an email via an external API.
+    """
+    logger.info(f"📧 Sending email to {email_address}...")
+    time.sleep(0.5)  # Fast task
+    logger.info(f"📧 Email sent to {email_address}!")
+    return {"status": "sent", "to": email_address}
 
 @shared_task(bind=True)
-def leaky_task(self, iteration: int):
+def process_csv(self, file_id: int):
     """
-    Simulates a task that leaks ~1MB of memory per execution.
+    Heavy, CPU-bound task.
+    In a real app, this parses a 100MB CSV file.
     """
-    global _leaked_memory
-    
-    # Append 1MB of string data to the global list
-    _leaked_memory.append("A" * 1024 * 1024)
-    
-    if iteration % 50 == 0:
-        logger.info(f"Task {iteration} executed. Leaked memory size: {len(_leaked_memory)} MB")
-        
-    return {"iteration": iteration, "leaked_mb": len(_leaked_memory)}
+    logger.info(f"💾 Abstracting 100MB CSV {file_id}...")
+    for i in range(10):
+        time.sleep(2)  # Takes 20 seconds total
+        logger.info(f"💾 CSV {file_id} - {i*10}% parsed")
+    logger.info(f"💾 CSV {file_id} parsing complete.")
+    return {"status": "parsed", "file_id": file_id}

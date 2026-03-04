@@ -1,117 +1,133 @@
-# Module 5: Memory Behavior & Large Task Volumnes
+# Module 6: Queue Isolation & Routing
 
 ## 🎯 Learning Objective
-Understand how Celery worker memory behaves during high-volume processing, why long-running Python processes leak memory, and how to configure hard safety limits to prevent Out-Of-Memory (OOM) crashes.
+Understand how to define multiple Celery queues, route different tasks to dedicated queues, and boot specialized workers to prevent "Queue Starvation."
 
 ## 📊 Theory Slides Content
-- **The Python Memory Problem**: Python's garbage collector isn't perfect. Background workers that process tens of thousands of tasks (like image resizing, large ORM querysets, or pandas dataframes) will slowly leak memory over hours or days.
-- **Copy-On-Write (CoW)**: Celery's prefork pool uses CoW. When the master forks children, they share the parent's memory. As children write data, they get their own copies of memory pages, increasing total RAM usage.
-- **OOMKilled**: If a Kubernetes pod or Docker container exceeds its RAM limit, the OS kernel forcefully terminates it (`SIGKILL`). Any tasks running at that exact microsecond are aborted.
-- **Recycling Workers**: The only guaranteed way to fix Python memory leaks in Celery is to gracefully kill and replace worker processes *before* they crash.
-- **`max_tasks_per_child`**: Tells Celery to kill a worker process and spawn a fresh one after it completes N tasks.
-- **`max_memory_per_child`**: Tells Celery to kill a worker process if its Resident Set Size (RSS) exceeds X kilobytes.
+- **The Single Queue Problem**: By default, Celery uses one queue named `celery`. If you have long CSV imports and fast password-reset emails in the same queue, an influx of CSVs will stall password resets for hours.
+- **Queue Starvation**: When low-priority, high-duration tasks consume all worker connection pools, starving high-priority, low-duration tasks.
+- **Queue Isolation Strategy**: Separate workloads by profile: CPU-bound (`imports`), IO-bound (`notifications`), and critical SLAs (`critical`).
+- **Task Overrides**: When calling `.delay()`, you can force a queue: `task.apply_async(queue='critical')`.
+- **Worker Segregation**: You must start separate worker processes passing the `-Q` flag to tell them which queue(s) to listen to.
 
 ## 🧠 Deep Dive Instructor Notes
-Memory leaks are the #1 silent killer of Celery deployments. You might deploy on Monday, everything looks fine, but by Friday the workers are consuming 4GB of RAM and getting OOMKilled by Kubernetes. If tasks aren't using `acks_late=True` when the OOMKill happens, those tasks are lost forever.
-Never assume your tasks don't leak memory. Always set `max_tasks_per_child` (e.g., 200). For unpredictable workloads (like generating giant PDF reports), combine it with `max_memory_per_child` as a hard safety net so the worker process recycles itself gracefully *after* finishing its current task, rather than letting the OS kill it mid-task.
+Routing is done using the `CELERY_TASK_ROUTES` dict in Django settings. Do not rely on developers manually calling `.apply_async(queue='name')`. Set it transparently in the config so `send_email.delay()` always goes to the right place.
+Also, the worker listening to `imports` needs different resource limits (e.g., lower concurrency due to high memory) compared to the worker listening to `notifications` (high concurrency, fast execution). Always tune the worker to the queue it serves.
 
 ## 💻 Code Implementation
+
+**Path:** `core/settings.py` (Appended)
+```python
+from kombu import Queue, Exchange
+
+CELERY_TASK_QUEUES = (
+    Queue('default',       Exchange('direct'), routing_key='default'),
+    Queue('notifications', Exchange('direct'), routing_key='notifications'),
+    Queue('imports',       Exchange('direct'), routing_key='imports'),
+)
+CELERY_TASK_DEFAULT_QUEUE = 'default'
+
+CELERY_TASK_ROUTES = {
+    'demo.tasks.send_email':  {'queue': 'notifications'},
+    'demo.tasks.process_csv': {'queue': 'imports'},
+}
+```
+
 **Path:** `demo/tasks.py`
 ```python
 import time
 import logging
 from celery import shared_task
-
 logger = logging.getLogger(__name__)
 
-# ARTIFICIAL MEMORY LEAK
-_leaked_memory = []
+@shared_task(bind=True)
+def send_email(self, email_address: str):
+    logger.info(f"📧 Sending email to {email_address}...")
+    time.sleep(0.5) 
+    logger.info(f"📧 Email sent to {email_address}!")
+    return
 
 @shared_task(bind=True)
-def leaky_task(self, iteration: int):
-    global _leaked_memory
-    # Append 1MB of string data to the global list
-    _leaked_memory.append("A" * 1024 * 1024)
-    if iteration % 50 == 0:
-        logger.info(f"Task {iteration} executed. Leaked memory size: {len(_leaked_memory)} MB")
-    return {"iteration": iteration, "leaked_mb": len(_leaked_memory)}
+def process_csv(self, file_id: int):
+    logger.info(f"💾 Parsing 100MB CSV {file_id}...")
+    time.sleep(20)
+    logger.info(f"💾 CSV {file_id} parsing complete.")
+    return
 ```
 
-**Path:** `scripts/memory_monitor.sh`
-```bash
-#!/bin/bash
-while true; do
-  docker-compose exec -T worker bash -c "ps -eo pid,rss,cmd --sort=-rss | grep celery | head -n 3"
-  echo "----------------------------------------"
-  sleep 2
-done
+**Path:** `scripts/queue_flood.py`
+```python
+import time
+def simulate_starvation():
+    from demo.tasks import process_csv, send_email
+    for i in range(10): process_csv.delay(i)
+    time.sleep(5)
+    for i in range(5): send_email.delay(f"user{i}@example.com")
 ```
 
 ## 🐳 Docker Commands to Run
 ```bash
-# Bad configuration (No memory limits)
-docker-compose run worker celery -A core worker -c 1 --loglevel=info
+# Bad System (1 Worker, listening to ALL queues)
+docker-compose run worker celery -A core worker -c 2 -Q default,notifications,imports --loglevel=info
 
-# Good configuration (Process recycles after 50 tasks)
-docker-compose run worker celery -A core worker -c 1 --loglevel=info --max-tasks-per-child=50
+# Good System (Dedicated Workers)
+# Terminal 1 (Imports)
+docker-compose run worker celery -A core worker -c 1 -Q imports --loglevel=info
 
-# Absolute Safety (Process recycles if it hits 400MB)
-docker-compose run worker celery -A core worker -c 1 --loglevel=info --max-memory-per-child=400000
+# Terminal 2 (Emails)
+docker-compose run worker celery -A core worker -c 2 -Q notifications --loglevel=info
 ```
 
 ## 🔬 Hands-On Lab Steps
-1. Make sure your environment is running: `make up`
-2. Open a terminal and start the memory monitor: `bash scripts/memory_monitor.sh`
-3. Notice the base memory of the worker process (usually ~70-90MB).
-4. Run the flood script to enqueue 1,000 leaky tasks:
-   `docker-compose run web uv run python manage.py shell -c "from scripts.flood_tasks import flood_tasks; flood_tasks()"`
-5. Watch the memory monitor as the bad worker configuration consumes hundreds of megabytes of RAM.
-6. Stop the worker (`make down`).
-7. Start a worker configured with limits:
-   `docker-compose run worker celery -A core worker -c 1 --loglevel=info --max-tasks-per-child=50`
-8. Re-run the flood script. Watch the memory monitor. When the child process hits 50 executions, it dies, releasing all RAM, and a fresh 70MB process takes its place. The memory curve looks like a sawtooth instead of a cliff.
+1. Bring the system up, but stop the default worker: `make up; docker-compose stop worker`.
+2. Start the "Bad System" worker (it listens to all queues but only has concurrency 2).
+   `docker-compose run worker celery -A core worker -c 2 -Q default,notifications,imports --loglevel=info`
+3. In a Django shell, run the flood script:
+   `docker-compose run web uv run python manage.py shell -c "from scripts.queue_flood import simulate_starvation; simulate_starvation()"`
+4. **Observe Starvation:** The CSV tasks consume both worker slots. The email tasks arrive 5 seconds later but wait nearly 20+ seconds before they begin processing. A user waiting for a password reset is very unhappy!
+5. Stop the bad worker.
+6. Open Terminal A and start the dedicated `imports` worker (concurrency 1).
+7. Open Terminal B and start the dedicated `notifications` worker (concurrency 2).
+8. Re-run the flood script.
+9. **Observe Isolation:** The CSV tasks queue up in Terminal A. 5 seconds later, emails hit Terminal B and process *instantly*, unaffected by the CSV load!
 
 ## 🧪 At Least 3 Test Cases
-1. **Unbounded Leak**: Run 200 tasks with no limits. Verify the single worker process's RSS exceeds 200MB.
-2. **Task Count Recycling**: Run 200 tasks with `--max-tasks-per-child=50`. Verify the worker PID changes exactly 4 times during the run, and memory never exceeds ~130MB.
-3. **Memory Threshold Recycling**: Run `--max-memory-per-child=100000` (100MB). Watch the PID change as soon as the leaked memory pushes the process over 100MB.
+1. **Routing Verification**: Send `send_email.delay()`. Verify it lands in the `notifications` list in Redis, not `celery`.
+2. **Bad Performance Baseline**: Trigger 5 CSVs and 1 Email on a unified worker. Ensure Email latency > CSV duration.
+3. **Queue Isolation Proof**: Trigger same load on separated workers. Ensure Email latency < 1 second.
 
 ## 💥 1 Failure Simulation Scenario
-**Triggering an OOM-like crash**
-Run the worker inside a Docker container with a hard memory limit of 150MB (`docker run --memory 150m ...`), with no Celery recycling config. Submit 500 leaky tasks. Watch Docker silently `SIGKILL` the container when it hits 150MB. If `acks_late` is off, the specific task executing at the moment of death drops into the void.
+**Starving the Monolith**
+When teams combine user-facing latency-sensitive tasks (OTP SMS) with background cron jobs (weekly reports) on a single `-Q default` worker pool, launching the Sunday reports guarantees that no users can log in via OTP SMS for 3 hours. We simulate this exact spike in `scripts/queue_flood.py`.
 
 ## 📝 Expected Logs / Terminal Output
-**Memory Monitor (Sawtooth pattern with max_tasks_per_child)**
+**Separated Workers (Notifications Terminal)**
 ```text
-  PID   RSS CMD
-    1 70432 [celeryd: celery@worker:MainProcess]
-   10 95112 [celeryd: celery@worker:ForkPoolWorker-1]
-----------------------------------------
-... (after 40 tasks)
-  PID   RSS CMD
-    1 70432 [celeryd: celery@worker:MainProcess]
-   10 135400 [celeryd: celery@worker:ForkPoolWorker-1]   <-- High RAM
-----------------------------------------
-... (after 50 tasks, process recycles!)
-  PID   RSS CMD
-   42 75100 [celeryd: celery@worker:ForkPoolWorker-2]    <-- New PID, Fresh RAM!
-    1 70432 [celeryd: celery@worker:MainProcess]
+[INFO/MainProcess] celery@worker ready.
+... (5 seconds pass, no CSV logs here) ...
+[INFO/ForkPoolWorker-1] 📧 Sending email to user0@example.com...
+[INFO/ForkPoolWorker-1] 📧 Email sent to user0@example.com!
+```
+
+**Separated Workers (Imports Terminal)**
+```text
+[INFO/ForkPoolWorker-1] 💾 Parsing 100MB CSV 1...
+[INFO/ForkPoolWorker-1] ... (Blocked doing heavy work while emails fly by cleanly on the other worker) ...
 ```
 
 ## 🔍 Explanation of WHY behavior happens
-Python's memory management uses reference counting. Often, ORMs like Django stash objects in request-local caches, or variables get trapped in closure scopes. Furthermore, memory fragmentation in long-running processes means the OS doesn't always get RAM back immediately when Python `del`s an object. By telling Celery to recycle the OS-level process (`max_tasks` or `max_memory`), the Linux kernel aggressively reclaims 100% of the leaked RAM.
+A Celery worker is just `N` python processes pulling items off a list. If `N=2`, and 2 long items are pulled first, the worker is "full". It mathematically cannot pull the 3rd item until one process finishes. By dividing them into separate Redis Lists (`imports` and `notifications`) and assigning separate worker containers to watch those different lists, we physically isolate the compute pools.
 
 ## ⚠️ Production Risk Explanation
-Without worker recycling, every busy Celery worker will eventually run out of memory. When this happens in Kubernetes, the pod gets `OOMKilled`. If it happens frequently, Kubernetes places the pod into `CrashLoopBackOff`, effectively taking your workers completely offline and causing the queue to infinitely backlog.
+Single-queue architecture is dangerous. A bad actor uploading 5,000 profile pictures at once can bring your entire background processing system to a halt, delaying critical infrastructure tasks like payment processing or fraud checks.
 
 ## 🛠️ Production-Grade Fix
-Add these directly to your `settings.py` so you never forget to pass them as CLI flags:
-```python
-CELERYD_MAX_TASKS_PER_CHILD = 200        # Recycle process every 200 tasks
-CELERYD_MAX_MEMORY_PER_CHILD = 400000    # Hard limit of 400MB per worker process
-```
+Configure at least three generic queue profiles in `settings.py`:
+1. `critical` (Dedicated workers, SLA < 1s)
+2. `notifications` (High concurrency workers, gevent pool, SLA < 5s)
+3. `default`/`batch` (Prefork workers, long-running tasks, SLA: unbounded)
 
 ## ✅ Real-World Checklist
-- [x] Total Pod/Container memory limit is at least 2x the sum of all worker memory limits.
-- [x] `max_tasks_per_child` is always set (adjust lower for memory-heavy tasks, higher for fast tasks).
-- [x] Alerting is configured if queue length spikes, detecting silent `CrashLoopBackOff` failures.
+- [x] Background tasks are profiled by expected latency (Heavy CPU vs Fast IO).
+- [x] Heavy/Slow tasks are explicitly routed to an isolated queue.
+- [x] Deployments provision separate worker pods per queue group.

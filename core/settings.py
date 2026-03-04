@@ -139,3 +139,19 @@ ONCE = {
         'url': CELERY_BROKER_URL,
     }
 }
+
+# Queue Routing
+from kombu import Queue, Exchange
+
+CELERY_TASK_QUEUES = (
+    Queue('default',       Exchange('direct'), routing_key='default'),
+    Queue('notifications', Exchange('direct'), routing_key='notifications'),
+    Queue('imports',       Exchange('direct'), routing_key='imports'),
+)
+
+CELERY_TASK_DEFAULT_QUEUE = 'default'
+
+CELERY_TASK_ROUTES = {
+    'demo.tasks.send_email':  {'queue': 'notifications'},
+    'demo.tasks.process_csv': {'queue': 'imports'},
+}
