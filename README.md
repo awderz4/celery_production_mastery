@@ -1,123 +1,96 @@
-# Module 8: Observability & Monitoring
+# Module 9: Failure Engineering
 
 ## 🎯 Learning Objective
-Understand why distributed systems are fundamentally un-debuggable without strict observability pipelines, how to use Flower for active monitoring, and why JSON logging is required for modern alerting.
+Master the art of Chaos Engineering in Celery. Understand exactly how the system reacts when critical infrastructure components fail, and verify that no tasks are permanently lost.
 
 ## 📊 Theory Slides Content
-- **Flower**: A real-time web UI and API for Celery. It intercepts Celery events (`task-sent`, `task-succeeded`, etc.) to build a dashboard of workers and tasks.
-- **The Three Pillars**: Logging (what), Metrics (how much), Tracing (where).
-- **Structured JSON Logging**: Plain text logs using `logger.info("User 5 sent")` are useless for dashboards. JSON logs `{"msg": "Email sent", "user_id": 5, "latency": 12.4}` can be queried by aggregators like ELK or Datadog.
-- **Correlation IDs**: A unique ID generated at the Django HTTP request boundary, injected into the Celery task context, and logged globally so you can trace a user's web request through multiple background workers.
-- **The Silent Failure**: If a task hangs forever (e.g., API call without a timeout), no exception is thrown. Active monitoring and timeouts are the only way to detect and recover from this.
+- **Broker Crash (Redis goes down)**: Workers enter an infinite reconnect loop. In-flight tasks continue executing, but the worker cannot `SET` the result back to Redis, resulting in result-loss (though the side-effect work is done).
+- **Producer Impact**: When Redis is down, Django's `.delay()` throws a `ConnectionError` synchronously during the web request. This causes HTTP 500s unless wrapped in a circuit breaker.
+- **Worker Crash (OOMKilled)**: The OS sends `SIGKILL`. Pre-fetched tasks in memory are destroyed. If `acks_late=False`, those tasks are gone globally. If `acks_late=True`, Redis re-queues them after `visibility_timeout`.
+- **Beat Crash**: If the Beat scheduler dies, periodic tasks stop firing immediately. When Beat restarts, it **does not** automatically backfill missed runs.
+- **Network Partitions**: If the TCP connection drops, workers eventually timeout. Kombu (Celery's networking library) automatically tries to re-establish the connection.
 
 ## 🧠 Deep Dive Instructor Notes
-Instructors should focus heavily on the difference between debugging locally and operating in production. Locally, you look at `docker-compose logs`. In production with 50 worker pods executing 30,000 tasks an hour, `kubectl logs` is impossible to read. 
-Setting your Python loggers to output JSON is the single highest ROI DevOps task you can do. It allows you to build a Datadog graph of `avg(celery.task.latency) by task_name`, which is impossible with string logs.
-Flower is crucial for *operational* checks (e.g., "Why did my deploy just kill the critical queue?"). Exposing it on port 5555 securely (with basic auth) is mandatory.
+You cannot claim a distributed system is production-ready until you have purposefully destroyed its components while under load. 
+A common misconception is that if the broker drops, Celery will cache the `.delay()` calls. It does not. If Redis is down, Django views fail. You must catch `redis.exceptions.ConnectionError` inside your Django views and decide whether to drop the task, alert the user, or route to a fallback system.
+Furthermore, testing a Worker Crash proves why `acks_late` is the single most important setting in `settings.py`. Without it, node rotation in Kubernetes causes data loss.
 
 ## 💻 Code Implementation
 
-**Path:** `demo/tasks.py`
-```python
-import time
-import logging
-from celery import shared_task
-logger = logging.getLogger(__name__)
+**Path:** `scripts/chaos_monkey.sh`
+```bash
+#!/bin/bash
+echo "🔥 CELERY CHAOS MONKEY 🔥"
+echo "1) Kill Redis (Broker Crash)"
+echo "2) Kill Worker (OOM / Node Death)"
+echo "3) Pause Network (Simulate network partition)"
+read -p "Enter choice [1-3]: " choice
 
-@shared_task(bind=True)
-def stuck_task(self):
-    logger.info("Executing 3rd party API call... (Oops, didn't specify a timeout!)")
-    for i in range(3600):
-        time.sleep(1)
-        if i % 10 == 0:
-            logger.info("...still waiting on the API...")
-    return {"status": "done"}
-```
-
-**Path:** `core/settings.py` (Appended)
-```python
-# Structured JSON Logging
-LOGGING = {
-    'version': 1,
-    'disable_existing_loggers': False,
-    'formatters': {
-        'json': {
-            '()': 'pythonjsonlogger.jsonlogger.JsonFormatter',
-            'format': '%(asctime)s %(levelname)s %(name)s %(message)s',
-        }
-    },
-    'handlers': {
-        'console': {'class': 'logging.StreamHandler', 'formatter': 'json'},
-    },
-    'loggers': {
-        'celery': {'handlers': ['console'], 'level': 'INFO', 'propagate': True},
-        'demo': {'handlers': ['console'], 'level': 'INFO', 'propagate': True}
-    },
-}
-```
-
-**Path:** `scripts/sim_stuck.py`
-```python
-def simulate_stuck_worker():
-    from demo.tasks import stuck_task
-    print("Enqueuing a task that will hang forever...")
-    task = stuck_task.delay()
-    print(f"Task ID: {task.id}")
+if [ "$choice" == "1" ]; then
+    docker-compose stop redis
+elif [ "$choice" == "2" ]; then
+    docker kill $(docker-compose ps -q worker)
+elif [ "$choice" == "3" ]; then
+    docker pause $(docker-compose ps -q worker)
+    sleep 10
+    docker unpause $(docker-compose ps -q worker)
+fi
 ```
 
 ## 🐳 Docker Commands to Run
 ```bash
-# Start cluster (Flower runs automatically on port 5555)
+# Ensure everything is running
 make up
 
-# Check logs to see JSON formatted output
-docker-compose logs -f worker
-
-# Simulate stuck task
-docker-compose run web uv run python manage.py shell -c "from scripts.sim_stuck import simulate_stuck_worker; simulate_stuck_worker()"
+# Run the Chaos Monkey!
+bash scripts/chaos_monkey.sh
 ```
 
 ## 🔬 Hands-On Lab Steps
-1. Bring up the environment (`make up`).
-2. Go to `http://localhost:5555` in your browser. This is Flower.
-3. Click on the **Workers** tab. Verify your worker is online and has available concurrency slots.
-4. Go back to your terminal and watch logs: `make logs`.
-5. Notice how all the Celery logs are now written perfectly as JSON dictionaries! This allows logging providers to treat every log line as a queryable database row.
-6. Run the script: `docker-compose run web uv run python manage.py shell -c "from scripts.sim_stuck import simulate_stuck_worker; simulate_stuck_worker()"`
-7. Go to the **Tasks** tab in Flower. Notice the task is permanently stuck in `STARTED` state.
-8. Go to the **Workers** tab. Notice the `Active Tasks` metric shows `1`, forever. Your worker has been hijacked!
+1. Bring the environment up: `make up`
+2. Start tailing the worker logs: `make logs`
+3. Enqueue a 60-second task (from Module 2):
+   `docker-compose run web uv run python manage.py shell -c "from demo.tasks import long_task; long_task.delay(999)"`
+4. Run the Chaos Monkey: `bash scripts/chaos_monkey.sh`
+5. **Select Option 1 (Kill Redis)** while the task is sleeping.
+6. Watch the worker logs. The worker will finish the `long_task`, but at the very end when it tries to write the result, it will throw a giant stack trace: `redis.exceptions.ConnectionError: Error 111 connecting to redis:6379`.
+7. **Select Option 2 (Kill Worker)**. Note how the task never finishes. Restart the worker. Because we set `acks_late=True`, watch the worker instantly resume the task that was interrupted!
 
 ## 🧪 At Least 3 Test Cases
-1. **JSON Log Validation**: Enqueue any task, verify `{"levelname": "INFO", "message": "..."}` appears in standard out natively.
-2. **Flower API Ping**: `curl http://localhost:5555/api/workers` and ensure it returns JSON metadata about the active workers.
-3. **Queue Inspection Backlog**: Force a worker offline, submit 5 tasks, use Flower to verify the Queue Length accurately reflects the backlog.
+1. **Producer Resilience**: Stop Redis, call `.delay()`. Assert that a synchronous Exception is thrown.
+2. **Result Isolation**: Stop Redis while a task is running. Assert the task finishes its work (e.g., changes a DB row) even if it fails to store the Celery Result.
+3. **Partition Recovery**: Use `docker pause` to freeze the worker. Unpause it 15 seconds later. Assert the worker automatically re-connects to Redis and resumes consuming tasks.
 
 ## 💥 1 Failure Simulation Scenario
-**The Permanent Hang**
-We submit `stuck_task.delay()`. Because `requests.get()` in Python has no default timeout, if the external server accepts the connection but never sends a TCP `FIN` or data, Python hangs infinitely. As shown in the lab, this occupies a Celery worker thread forever. If you get 4 of these, a 4-concurrency worker is 100% frozen indefinitely natively bypassing the CPU while doing 0 work. 
+**Redis Hard Crash (OOM)**
+If Redis runs out of memory and the Linux kernel OOMKills it, the socket closes instantly. Every single worker process listening to `BRPOP` gets an `EOFError` or `ConnectionResetError`. They all immediately drop what they are doing (message-consumption wise) and enter a blocking reconnect loop (`Trying to reconnect...`). Task throughput drops to 0 instantly, protecting the downstream database from further load until Redis restarts.
 
 ## 📝 Expected Logs / Terminal Output
-**JSON Logs Output**
-```json
-{"asctime": "2026-03-04 12:00:01,123", "levelname": "INFO", "name": "celery.worker.strategy", "message": "Task demo.tasks.stuck_task[fb63-abc] received"}
-{"asctime": "2026-03-04 12:00:01,150", "levelname": "INFO", "name": "demo.tasks", "message": "Executing 3rd party API call... (Oops, didn't specify a timeout!)"}
+**Redis Killed Mid-Task**
+```text
+[INFO/ForkPoolWorker-1] 🔴 Completed LONG task 999
+[ERROR/MainProcess] consumer: Cannot connect to redis://redis:6379/0: Error 111 connecting to redis:6379. Connection refused..
+Trying again in 2.00 seconds... (1/100)
 ```
 
 ## 🔍 Explanation of WHY behavior happens
-Celery simply runs the Python function it was given. If the Python function invokes a blocking system call (`sleep`, `socket.recv`) that never returns, the OS blocks the process. Celery doesn't inherently interrupt tasks unless configured with explicit Hard Time Limits.
+Celery uses a library called `Kombu` to negotiate messaging. Kombu maintains a persistent TCP connection to Redis. When you `docker stop redis`, the Docker daemon sends a TCP `FIN` packet. Kombu catches that the socket is closed and triggers its internal retry loop. Because we configured `retry_on_timeout: True` in `settings.py`, Kombu will faithfully wait and try to reconnect indefinitely, rather than crashing the worker container aggressively.
 
 ## ⚠️ Production Risk Explanation
-The "Infinite Hang" is how companies lose entire clusters. A third-party API goes slow for 10 minutes. 1,000 background tasks accumulate waiting on that API. All 1,000 worker processes hang forever. Deploying new code doesn't fix it. The only fix is a manual restart of the entire Celery infrastructure while users scream.
+If you fail to understand failure modes, you will write weak Django code. If you assume `send_email.delay()` always succeeds, and your password-reset view does not wrap `.delay()` in a `try/except`, a 5-second Redis reboot during a server patch will cause 500 Server Errors for random users trying to reset their passwords. 
 
 ## 🛠️ Production-Grade Fix
-1. *Always* use `timeout=` on every `requests`, `urllib`, or DB call.
-2. Set a global fail-safe limit in `settings.py`:
+1. Ensure your Django views fail gracefully when the queue is down:
    ```python
-   CELERYD_TASK_TIME_LIMIT = 600       # SIGKILLs worker after 10m
-   CELERYD_TASK_SOFT_TIME_LIMIT = 500  # Raises SoftTimeLimitExceeded after 8.3m
+   try:
+       send_email.delay(user.email)
+   except Exception as e:
+       logger.critical(f"Redis is DOWN! Dropping email task: {e}")
+       return HttpResponse("Background systems currently offline", status=503)
    ```
+2. Monitor `celery_worker_up` metrics in Prometheus to detect the reconnect loops.
 
 ## ✅ Real-World Checklist
-- [x] Every print/log statement is exported as JSON in production.
-- [x] Flower (or similar) is deployed for active observability.
-- [x] The `CELERYD_TASK_TIME_LIMIT` variable is explicitly set so no task can ever execute infinitely.
+- [x] Django API gracefully handles Broker outages without throwing 500s.
+- [x] Worker nodes automatically reconnect after a network partition.
+- [x] Result loss due to a Broker outage does not corrupt business logic.
