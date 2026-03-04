@@ -1,42 +1,50 @@
 import time
+import random
 import logging
 from celery import shared_task
-from django.db import IntegrityError
-from .models import ProcessedInvoice
-from celery_once import QueueOnce
 
 logger = logging.getLogger(__name__)
 
-@shared_task(bind=True, acks_late=True, reject_on_worker_lost=True)
-def process_invoice(self, invoice_id: str):
-    logger.info(f"Processing invoice {invoice_id}")
-    # Using get_or_create provides atomic UPSERT-like behavior
-    obj, created = ProcessedInvoice.objects.get_or_create(
-        invoice_id=invoice_id,
-        defaults={'status': 'processing'}
-    )
-    if not created:
-        logger.warning(f'Invoice {invoice_id} already processed. Skipping duplicate execution.')
-        return {'status': 'skipped', 'reason': 'already_processed'}
-    
-    try:
-        time.sleep(5)  # Simulate DB-heavy or API work
-        obj.status = 'done'
-        obj.save(update_fields=['status'])
-        logger.info(f"Invoice {invoice_id} finished")
-        return {"invoice_id": invoice_id, "status": "done"}
-    except Exception:
-        # If we failed mid-processing, remove the lock row so it can be retried safely
-        obj.delete()
-        raise
+# Simulated external API that fails 80% of the time
+def call_flaky_api():
+    if random.random() < 0.8:
+        raise ConnectionError("503 Service Unavailable")
+    return {"status": "success"}
 
-@shared_task(base=QueueOnce, once={'graceful': True, 'timeout': 3600})
-def sync_user_data(user_id: int):
+@shared_task(bind=True)
+def flaky_task_no_limits(self):
     """
-    Guaranteed: only 1 instance per user_id runs at a time.
-    If queued multiple times, duplicates are safely discarded without error if graceful=True
+    BAD PRACTICE: No max_retries, no backoff.
+    Will hammer the API infinitely as fast as the worker can run it.
     """
-    logger.info(f"Syncing user {user_id}")
-    time.sleep(10)
-    logger.info(f"Done syncing user {user_id}")
-    return {"user_id": user_id, "status": "synced"}
+    logger.info(f"Task {self.request.id} attempting API call...")
+    try:
+        call_flaky_api()
+        logger.info(f"Task {self.request.id} succeeded!")
+    except Exception as exc:
+        logger.warning(f"Task {self.request.id} failed, retrying immediately!")
+        # Retries with countdown=0 by default
+        raise self.retry(exc=exc)
+
+@shared_task(
+    bind=True,
+    max_retries=5,
+    acks_late=True
+)
+def flaky_task_with_jitter(self):
+    """
+    GOOD PRACTICE: Exponential backoff + Jitter
+    """
+    logger.info(f"Task {self.request.id} attempting API call (Retry {self.request.retries})...")
+    try:
+        call_flaky_api()
+        logger.info(f"Task {self.request.id} succeeded!")
+    except Exception as exc:
+        # Exponential backoff: 2s, 4s, 8s, 16s...
+        base_delay = 2 ** self.request.retries
+        # Jitter: Add up to 30% randomness to prevent thundering herd
+        jitter = random.uniform(0, base_delay * 0.3)
+        delay = int(base_delay + jitter)
+        
+        logger.warning(f"Task {self.request.id} failed. Retrying in {delay}s...")
+        raise self.retry(exc=exc, countdown=delay)

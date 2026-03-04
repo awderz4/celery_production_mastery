@@ -1,125 +1,130 @@
-# Module 3: Idempotency & At-Least-Once Delivery
+# Module 4: Retry Engineering & Storm Prevention
 
 ## 🎯 Learning Objective
-Understand the myth of "exactly-once" delivery, accept the reality of "at-least-once" delivery, and implement patterns that make safe duplicate execution via Idempotency.
+Understand how blindly retrying tasks can destroy your infrastructure, and learn how to implement exponential backoff with jitter to safely handle failures.
 
 ## 📊 Theory Slides Content
-- **Exactly-Once vs At-Least-Once**: Network partitions mean you can never reliably prove a worker both finished a task *and* told the broker it finished. Systems guarantee "at-least-once" delivery.
-- **Why Duplicate Executions Happen**: Redis visibility timeout expiring on long tasks, worker OOMKilled before ACK, network blips, or manual retry storms.
-- **Idempotency**: A property of operations where applying it once has the exact same effect as applying it multiple times.
-- **Database Unique Constraints**: The most reliable way to enforce idempotency is at the storage layer via Unique Constraints (`get_or_create`).
-- **Distributed Locks**: For operations without a database (like third-party APIs), we use distributed locks like `celery-once` to prevent concurrent execution duplicates.
+- **The Retry Storm**: When an external API goes down, 10,000 tasks might fail at once. If they all retry instantly, your workers spend 100% of their CPU hammering a broken API, preventing any other work from happening.
+- **Exponential Backoff**: Increasing the delay between retries exponentially (e.g., 2s, 4s, 8s, 16s) to give the failing service time to recover.
+- **The Thundering Herd**: If 10,000 tasks fail at exactly `T=0` and have a 10s backoff, they will ALL retry at exactly `T=10`. This creates massive spikes in load that bring down recovering services.
+- **Jitter**: Adding randomness (e.g., ±20%) to the backoff delay so tasks retry at slightly different times, smoothing out the load curve.
+- **Dead Letters**: When `max_retries` is exhausted, the task throws an exception and enters the `FAILURE` state. Production systems should catch this and route the payload to a separate queue for manual inspection.
 
 ## 🧠 Deep Dive Instructor Notes
-If you are processing payments, sending emails, or provisioning infrastructure, duplicate execution is disastrous. Because Celery guarantees at-least-once delivery (when using `acks_late=True`), tasks *will* be executed more than once eventually.
-The standard pattern is to decouple the "lock" from the Celery system. Do not rely on Celery to remember it ran a task. Instead, assert uniqueness in the Database using atomic `UPDATE` or `INSERT` commands (`get_or_create` handles this smoothly because it relies on the DB engine's unique index locks). Alternatively, `celery-once` implements a Redis lock before running the function, rejecting the queue attempt if the lock key already exists.
+It's tempting for developers to write `except Exception: raise self.retry()`. This is a catastrophic anti-pattern. If the database crashes, every single task in the queue will instantly fail, instantly retry, and enter an infinite loop of zero-second retries that pins the CPU and floods Redis.
+Always set `max_retries` in the task decorator. Always calculate a `countdown` dynamically using the task's current retry attempt count (`self.request.retries`). Adding `random.uniform()` to that delay is the hallmark of a resilient, senior-level distributed system.
 
 ## 💻 Code Implementation
-**Path:** `demo/models.py`
-```python
-from django.db import models
-
-class ProcessedInvoice(models.Model):
-    invoice_id = models.CharField(max_length=64, unique=True)
-    processed_at = models.DateTimeField(auto_now_add=True)
-    status = models.CharField(max_length=20, default='pending')
-```
-
 **Path:** `demo/tasks.py`
 ```python
 import time
+import random
 import logging
 from celery import shared_task
-from django.db import IntegrityError
-from .models import ProcessedInvoice
-from celery_once import QueueOnce
 
 logger = logging.getLogger(__name__)
 
-@shared_task(bind=True, acks_late=True, reject_on_worker_lost=True)
-def process_invoice(self, invoice_id: str):
-    logger.info(f"Processing invoice {invoice_id}")
-    obj, created = ProcessedInvoice.objects.get_or_create(
-        invoice_id=invoice_id,
-        defaults={'status': 'processing'}
-    )
-    if not created:
-        logger.warning(f'Invoice {invoice_id} already processed. Skipping duplicate execution.')
-        return {'status': 'skipped', 'reason': 'already_processed'}
-    
+def call_flaky_api():
+    if random.random() < 0.8:
+        raise ConnectionError("503 Service Unavailable")
+    return {"status": "success"}
+
+# BAD EXAMPLE
+@shared_task(bind=True)
+def flaky_task_no_limits(self):
     try:
-        time.sleep(5)  # Simulate DB-heavy or API work
-        obj.status = 'done'
-        obj.save(update_fields=['status'])
-        logger.info(f"Invoice {invoice_id} finished")
-        return {"invoice_id": invoice_id, "status": "done"}
-    except Exception:
-        obj.delete()
-        raise
+        call_flaky_api()
+    except Exception as exc:
+        raise self.retry(exc=exc) # Infinite immediate retries
+
+# GOOD EXAMPLE
+@shared_task(bind=True, max_retries=5, acks_late=True)
+def flaky_task_with_jitter(self):
+    try:
+        call_flaky_api()
+    except Exception as exc:
+        base_delay = 2 ** self.request.retries
+        jitter = random.uniform(0, base_delay * 0.3)
+        delay = int(base_delay + jitter)
+        raise self.retry(exc=exc, countdown=delay)
 ```
 
-**Path:** `scripts/force_duplicate.py`
+**Path:** `scripts/simulate_storm.py`
 ```python
-import time
+import sys
 
-def force_duplicate_execution():
-    from demo.tasks import process_invoice
-    print("Enqueuing invoice processing tasks...")
-    process_invoice.delay("INV-9999")
-    print("Simulating a duplicate delivery event starting while task 1 is running...")
-    process_invoice.delay("INV-9999")
-    print("Both tasks fired. Check worker logs.")
+def simulate_retry_storm():
+    from demo.tasks import flaky_task_no_limits, flaky_task_with_jitter
+    mode = sys.argv[1] if len(sys.argv) > 1 else 'bad'
+    if mode == 'bad':
+        for _ in range(100): flaky_task_no_limits.delay()
+    else:
+        for _ in range(100): flaky_task_with_jitter.delay()
 
 if __name__ == "__main__":
-    force_duplicate_execution()
+    simulate_retry_storm()
 ```
 
 ## 🐳 Docker Commands to Run
 ```bash
-# Migrate the DB for our new ProcessedInvoice model
-make migrate
+# Start Docker
+make up
 
-# Run the duplication script
-docker-compose run web uv run python manage.py shell -c "from scripts.force_duplicate import force_duplicate_execution; force_duplicate_execution()"
+# Run BAD simulation
+docker-compose run web uv run python manage.py shell -c "from scripts.simulate_storm import simulate_retry_storm; import sys; sys.argv=['', 'bad']; simulate_retry_storm()"
+
+# Run GOOD simulation
+docker-compose run web uv run python manage.py shell -c "from scripts.simulate_storm import simulate_retry_storm; import sys; sys.argv=['', 'good']; simulate_retry_storm()"
 ```
 
 ## 🔬 Hands-On Lab Steps
-1. Stop all workers: `make down`
-2. Run database migrations: `make migrate`
-3. Bring everything up: `make up`
-4. Tail worker logs: `make logs`
-5. Note how we simulate duplicate task execution in `scripts/force_duplicate.py`. If visibility timeout failed or the network dropped, the task gets re-queued and a second worker picks it up.
-6. Run the script: `docker-compose run web uv run python manage.py shell -c "from scripts.force_duplicate import force_duplicate_execution; force_duplicate_execution()"`
-7. Look at the logs. Worker 1 will pick up the first task. Worker 2 will pick up the second task and immediately log **"already processed. Skipping."** safely exiting.
+1. Make sure your environment is running and tail the worker logs (`make logs`).
+2. Notice the `flaky_task_no_limits` has no `max_retries` and no `countdown`.
+3. Run the bad simulation: `sys.argv=['', 'bad']; simulate_retry_storm()`
+4. Watch the terminal explode. 100 tasks instantly enter an incredibly fast, noisy retry loop. You have successfully created a self-inflicted DDoS attack.
+5. Stop the worker (`make down`), flush Redis (`docker-compose exec redis redis-cli FLUSHALL`) to clear the infinite loop.
+6. Start the environment again.
+7. Run the good simulation: `sys.argv=['', 'good']; simulate_retry_storm()`
+8. Observe the logs. It's calm. Tasks fail, but instead of immediately retrying, they sleep for 1s, then 2.1s, then 4.5s... giving the API time to recover. The load is spread out.
 
 ## 🧪 At Least 3 Test Cases
-1. **Regular Processing Test**: Ensuring an invoice is marked as 'done' after processing it once.
-2. **Duplication Test**: Sending 5 identical `invoice_id` tasks at the exact same millisecond. Only exactly 1 should execute; 4 should skip due to DB constraint.
-3. **QueueOnce Test**: Firing `sync_user_data.delay(42)` twice using `celery-once`. The second call won't even queue; the library itself prevents insertion to Redis.
+1. **Random Failure Test**: Using `flaky_task_with_jitter`, verify that it occasionally succeeds by reading the `[INFO]` log success message.
+2. **Backoff Math Validation**: Observe the logged retry delays (e.g., `Retrying in 2s...`, `Retrying in 4s...`). Ensure they increase.
+3. **Max Retries Threshold**: Submit a task to an API that *never* recovers (e.g. 100% failure rate). Ensure the task transitions to `FAILURE` after exactly 5 retries.
 
 ## 💥 1 Failure Simulation Scenario
-**Force Duplicate Execution**
-We run `.delay()` twice inside the simulator script with the exact same variables while the first is sleeping. Both workers receive the task string. The first worker locks the database row via `get_or_create`. The second worker gets `created=False` and cleanly ignores the work, averting double-charging the customer!
+**1000 Failing Tasks**
+If we simulate a full external API outage and submit 1000 tasks using `flaky_task_no_limits`, the queue length in Redis will spike immediately. But worse, the worker's CPU utilization will spike to 100%, and the networking layer will be saturated making outbound requests that just instantly fail. Other queues sharing the worker infrastructure will completely stall out.
 
 ## 📝 Expected Logs / Terminal Output
+**Bad Pattern (Storm)**
 ```text
-[INFO/ForkPoolWorker-1] Processing invoice INV-9999
-[INFO/ForkPoolWorker-2] Processing invoice INV-9999
-[WARNING/ForkPoolWorker-2] Invoice INV-9999 already processed. Skipping duplicate execution.
-[INFO/ForkPoolWorker-1] Invoice INV-9999 finished
+[WARNING/ForkPoolWorker-1] Task flaky_task_no_limits[abc] failed, retrying immediately!
+[WARNING/ForkPoolWorker-2] Task flaky_task_no_limits[xyz] failed, retrying immediately!
+[WARNING/ForkPoolWorker-1] Task flaky_task_no_limits[abc] failed, retrying immediately!
+... (1000s of lines per second)
+```
+
+**Good Pattern (Jitter)**
+```text
+[WARNING/ForkPoolWorker-1] Task flaky_task_with_jitter[abc] failed. Retrying in 1s...
+[WARNING/ForkPoolWorker-2] Task flaky_task_with_jitter[xyz] failed. Retrying in 1s...
+... (Silence for a second) ...
+[WARNING/ForkPoolWorker-1] Task flaky_task_with_jitter[abc] failed. Retrying in 2s...
+[WARNING/ForkPoolWorker-2] Task flaky_task_with_jitter[xyz] failed. Retrying in 3s... (Jitter spread them apart)
 ```
 
 ## 🔍 Explanation of WHY behavior happens
-When the `force_duplicate.py` script rapidly sends two identical tasks, both wait in the `celery` Redis list. Two separate prefork worker processes grab them sequentially. The first one hits the Postgres database, inserting the `invoice_id`. Because `invoice_id` has a `UNIQUE` constraint, when the second process hits the database immediately after, Postgres replies that the row already exists. The ORM's `get_or_create` catches this quietly and returns `created=False`.
+A `raise self.retry()` without a `countdown` puts the task immediately back at the head of the queue (technically, it just schedules it for `now`). If 100 tasks are failing, the worker will dequeue them, fail them, and enqueue them as fast as Python can execute, creating an infinite loop that pushes CPU up to 100% and crashes the broker due to log volume and network interrupts.
 
 ## ⚠️ Production Risk Explanation
-Every distributed architecture will occasionally send duplicate messages. Celery relies on Redis, and network switches drop packets. If your task hits a 3rd party Stripe API to charge a credit card and you never enforce idempotency... when the duplicate message arrives, you will charge the customer's credit card twice. Always assume every task will execute twice.
+Retries can destroy your system. An external API being slow is manageable. Your own Celery cluster spinning out of control and DDOS-ing your internal network because of zero-delay infinite retries is a catastrophic, self-inflicted, business-halting incident.
 
 ## 🛠️ Production-Grade Fix
-1. Bind every financial/destructive task to a database uniqueness constraint check.
-2. For APIs with no DB backing, use `celery-once` to rely on Redis's SETNX lock before task execution.
+Never omit `max_retries`. Never rely on the default retry delay. Always calculate an exponential backoff, and explicitly add random jitter to it.
 
 ## ✅ Real-World Checklist
-- [x] Every task has an implicit or explicit idempotency strategy.
-- [x] Primary keys, UUIDs, or hashes mapped to task arguments are used as unique DB keys.
-- [x] When a task aborts mid-execution, we release locks so it can retry safely.
+- [x] Every task uses `max_retries=X` (typically 3 to 5).
+- [x] Every task calculates a `countdown` before raising `self.retry`.
+- [x] Every `countdown` incorporates `random.uniform()` jitter.
+- [x] The `on_failure` handler or dead-letter queue catches exhausted retries.
