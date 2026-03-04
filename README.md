@@ -27,13 +27,13 @@ echo "3) Pause Network (Simulate network partition)"
 read -p "Enter choice [1-3]: " choice
 
 if [ "$choice" == "1" ]; then
-    docker-compose stop redis
+    docker compose stop redis
 elif [ "$choice" == "2" ]; then
-    docker kill $(docker-compose ps -q worker)
+    docker kill $(docker compose ps -q worker)
 elif [ "$choice" == "3" ]; then
-    docker pause $(docker-compose ps -q worker)
+    docker pause $(docker compose ps -q worker)
     sleep 10
-    docker unpause $(docker-compose ps -q worker)
+    docker unpause $(docker compose ps -q worker)
 fi
 ```
 
@@ -50,7 +50,7 @@ bash scripts/chaos_monkey.sh
 1. Bring the environment up: `make up`
 2. Start tailing the worker logs: `make logs`
 3. Enqueue a 60-second task (from Module 2):
-   `docker-compose run web uv run python manage.py shell -c "from demo.tasks import long_task; long_task.delay(999)"`
+   `docker compose run web uv run python manage.py shell -c "from demo.tasks import long_task; long_task.delay(999)"`
 4. Run the Chaos Monkey: `bash scripts/chaos_monkey.sh`
 5. **Select Option 1 (Kill Redis)** while the task is sleeping.
 6. Watch the worker logs. The worker will finish the `long_task`, but at the very end when it tries to write the result, it will throw a giant stack trace: `redis.exceptions.ConnectionError: Error 111 connecting to redis:6379`.

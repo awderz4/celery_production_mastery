@@ -8,14 +8,14 @@ read -p "Enter choice [1-3]: " choice
 
 if [ "$choice" == "1" ]; then
     echo "Stopping Redis..."
-    docker-compose stop redis
+    docker compose stop redis
     echo "Redis is down. Watch the worker logs to see ConnectionErrors."
     echo "Tasks submitted now will fail immediately at the Django layer."
-    echo "Run 'docker-compose start redis' to recover."
+    echo "Run 'docker compose start redis' to recover."
 
 elif [ "$choice" == "2" ]; then
     echo "Finding worker container..."
-    WORKER=$(docker-compose ps -q worker)
+    WORKER=$(docker compose ps -q worker)
     if [ -z "$WORKER" ]; then echo "Worker not running"; exit 1; fi
     echo "SIGKILLing worker $WORKER..."
     docker kill $WORKER
@@ -24,7 +24,7 @@ elif [ "$choice" == "2" ]; then
 
 elif [ "$choice" == "3" ]; then
     echo "Finding worker container..."
-    WORKER=$(docker-compose ps -q worker | head -n 1)
+    WORKER=$(docker compose ps -q worker | head -n 1)
     if [ -z "$WORKER" ]; then echo "Worker not running"; exit 1; fi
     echo "Pausing worker container network for 10 seconds..."
     docker pause $WORKER
