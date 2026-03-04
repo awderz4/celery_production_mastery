@@ -39,7 +39,7 @@ def process_data_basic(self, data_id: int):
 #!/bin/bash
 echo "Monitoring Redis commands..."
 echo "Run this in one terminal while submitting tasks in another."
-docker-compose exec redis redis-cli MONITOR | grep -E "celery|task|BRPOP|LPUSH|SET"
+docker compose exec redis redis-cli MONITOR | grep -E "celery|task|BRPOP|LPUSH|SET"
 ```
 
 ## 🐳 Docker Commands to Run
@@ -54,15 +54,15 @@ make logs
 ## 🔬 Hands-On Lab Steps
 1. Start the Docker environment: `make up`
 2. Open a terminal and run the Redis monitor script: `bash scripts/trace_redis.sh`
-3. Stop the worker container: `docker-compose stop worker`
+3. Stop the worker container: `docker compose stop worker`
 4. Open a Django shell: `make shell` and run `python manage.py shell`
 5. Enqueue 10 tasks: 
    ```python
    from demo.tasks import process_data_basic
    for i in range(10): process_data_basic.delay(i)
    ```
-6. Inspect Redis manually using `docker-compose exec redis redis-cli KEYS *`
-7. Restart the worker: `docker-compose start worker`
+6. Inspect Redis manually using `docker compose exec redis redis-cli KEYS *`
+7. Restart the worker: `docker compose start worker`
 8. Observe the task execution order (FIFO) in the worker logs.
 
 ## 🧪 At Least 3 Test Cases
@@ -73,7 +73,7 @@ make logs
 ## 💥 1 Failure Simulation Scenario
 **Kill Redis Mid-Processing**
 1. Enqueue 5 slow tasks.
-2. While the worker is processing task 2, stop Redis: `docker-compose stop redis`
+2. While the worker is processing task 2, stop Redis: `docker compose stop redis`
 3. Observe the worker's behavior in `make logs`. It will finish the current task, then fail to `SET` the result backend, throwing connection errors.
 
 ## 📝 Expected Logs / Terminal Output
