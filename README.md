@@ -62,16 +62,16 @@ echo "Worker killed. Check the queue using Flower or Redis monitor to see task r
 ```bash
 # Start Celery with specific prefetch settings
 # By default, we use prefetch=4 (the dangerous default) to show the bug.
-docker compose run -e CELERYD_PREFETCH_MULTIPLIER=4 worker celery -A core worker -c 1 --loglevel=info
+docker compose run -e CELERYD_PREFETCH_MULTIPLIER=4 worker uv run celery -A core worker -c 1 --loglevel=info
 
 # To fix the starvation issue:
-docker compose run -e CELERYD_PREFETCH_MULTIPLIER=1 worker celery -A core worker -c 1 --loglevel=info
+docker compose run -e CELERYD_PREFETCH_MULTIPLIER=1 worker uv run celery -A core worker -c 1 --loglevel=info
 ```
 
 ## 🔬 Hands-On Lab Steps
 1. Stop any currently running workers: `make down` then `docker compose up -d redis web flower`
 2. Open a worker terminal using the default (bad) settings:
-   `docker compose run set -e CELERYD_PREFETCH_MULTIPLIER=4 worker celery -A core worker -c 1 --loglevel=info`
+   `docker compose run -e CELERYD_PREFETCH_MULTIPLIER=4 worker uv run celery -A core worker -c 1 --loglevel=info`
 3. In a Django shell, queue 1 long task and 5 short tasks:
    ```python
    from demo.tasks import long_task, short_task
