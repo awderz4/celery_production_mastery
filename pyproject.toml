@@ -12,6 +12,7 @@ dependencies = [
     "django-celery-results>=2.6.0",
     "django-environ>=0.13.0",
     "flower>=2.0.1",
+    "python-json-logger>=4.0.0",
     "redis[hiredis]>=7.2.1",
     "requests>=2.32.5",
 ]
