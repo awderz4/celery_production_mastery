@@ -68,7 +68,7 @@ if __name__ == "__main__":
 ## 🐳 Docker Commands to Run
 ```bash
 # Start Docker
-make up
+make up && make migrate
 
 # Run BAD simulation
 docker compose run web uv run python manage.py shell -c "from scripts.simulate_storm import simulate_retry_storm; import sys; sys.argv=['', 'bad']; simulate_retry_storm()"

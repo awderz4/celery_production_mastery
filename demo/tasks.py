@@ -11,7 +11,7 @@ def call_flaky_api():
         raise ConnectionError("503 Service Unavailable")
     return {"status": "success"}
 
-@shared_task(bind=True)
+@shared_task(bind=True, default_retry_delay=0, max_retries=None)
 def flaky_task_no_limits(self):
     """
     BAD PRACTICE: No max_retries, no backoff.
