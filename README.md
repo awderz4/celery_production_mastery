@@ -112,7 +112,7 @@ We run `.delay()` twice inside the simulator script with the exact same variable
 When the `force_duplicate.py` script rapidly sends two identical tasks, both wait in the `celery` Redis list. Two separate prefork worker processes grab them sequentially. The first one hits the Postgres database, inserting the `invoice_id`. Because `invoice_id` has a `UNIQUE` constraint, when the second process hits the database immediately after, Postgres replies that the row already exists. The ORM's `get_or_create` catches this quietly and returns `created=False`.
 
 ## ⚠️ Production Risk Explanation
-Every distributed architecture will occasionally send duplicate messages. Celery relies on Redis, and network switches drop packets. If your task hits a 3rd party Stripe API to charge a credit card and you never enforce idempotency... when the duplicate message arrives, you will charge the customer's credit card twice. Always assume every task will execute twice.
+Every distributed architecture will occasionally send duplicate messages. Celery relies on Redis, and network switches drop packets. If your task hits a 3rd party Payment API to charge a credit card and you never enforce idempotency... when the duplicate message arrives, you will charge the customer's credit card twice. Always assume every task will execute twice.
 
 ## 🛠️ Production-Grade Fix
 1. Bind every financial/destructive task to a database uniqueness constraint check.
