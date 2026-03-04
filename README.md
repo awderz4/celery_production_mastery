@@ -41,19 +41,19 @@ if __name__ == "__main__":
 ## 🐳 Docker Commands to Run
 ```bash
 # Run the calculator
-docker-compose run web uv run python scripts/capacity_math.py
+docker compose run web uv run python scripts/capacity_math.py
 
 # Simulate overload
-docker-compose run web uv run python manage.py shell -c "from demo.tasks import long_task; [long_task.delay(i) for i in range(50)]"
+docker compose run web uv run python manage.py shell -c "from demo.tasks import long_task; [long_task.delay(i) for i in range(50)]"
 ```
 
 ## 🔬 Hands-On Lab Steps
 1. Bring up the environment and start Flower (`make up`).
-2. Run the interactive calculator: `docker-compose run web uv run python scripts/capacity_math.py`
+2. Run the interactive calculator: `docker compose run web uv run python scripts/capacity_math.py`
 3. Scenario 1: You have a CSV task taking 20 seconds. You need to process 60 CSVs per minute. Concurrency is 2. Calculate the required pods (Answer: 10 + 1).
 4. Simulate Overload: Look at `make logs`. We only have 1 `default` worker with concurrency 4 (let's assume).
 5. Open a Django shell and blast 50 instances of the 60-second `long_task`:
-   `docker-compose run web uv run python manage.py shell -c "from demo.tasks import long_task; [long_task.delay(i) for i in range(50)]"`
+   `docker compose run web uv run python manage.py shell -c "from demo.tasks import long_task; [long_task.delay(i) for i in range(50)]"`
 6. Open Flower. Observe the queue depth.
 7. Do the math: 50 tasks * 60s = 3,000 seconds of compute. Our worker has 4 concurrency. `3000 / 4 = 750 seconds`.
 8. The queue will take exactly 12.5 minutes to clear.

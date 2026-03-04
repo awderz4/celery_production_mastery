@@ -1,6 +1,6 @@
 #!/bin/bash
 echo "Finding the worker container ID..."
-CONTAINER_ID=$(docker-compose ps -q worker)
+CONTAINER_ID=$(docker compose ps -q worker)
 
 if [ -z "$CONTAINER_ID" ]; then
     echo "Worker is not running!"
