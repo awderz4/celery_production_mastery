@@ -50,13 +50,13 @@ done
 ## 🐳 Docker Commands to Run
 ```bash
 # Bad configuration (No memory limits)
-docker compose run worker celery -A core worker -c 1 --loglevel=info
+docker compose run worker uv run celery -A core worker -c 1 --loglevel=info
 
 # Good configuration (Process recycles after 50 tasks)
-docker compose run worker celery -A core worker -c 1 --loglevel=info --max-tasks-per-child=50
+docker compose run worker uv run celery -A core worker -c 1 --loglevel=info --max-tasks-per-child=50
 
 # Absolute Safety (Process recycles if it hits 400MB)
-docker compose run worker celery -A core worker -c 1 --loglevel=info --max-memory-per-child=400000
+docker compose run worker uv run celery -A core worker -c 1 --loglevel=info --max-memory-per-child=400000
 ```
 
 ## 🔬 Hands-On Lab Steps
@@ -68,7 +68,7 @@ docker compose run worker celery -A core worker -c 1 --loglevel=info --max-memor
 5. Watch the memory monitor as the bad worker configuration consumes hundreds of megabytes of RAM.
 6. Stop the worker (`make down`).
 7. Start a worker configured with limits:
-   `docker compose run worker celery -A core worker -c 1 --loglevel=info --max-tasks-per-child=50`
+   `docker compose run worker uv run celery -A core worker -c 1 --loglevel=info --max-tasks-per-child=50`
 8. Re-run the flood script. Watch the memory monitor. When the child process hits 50 executions, it dies, releasing all RAM, and a fresh 70MB process takes its place. The memory curve looks like a sawtooth instead of a cliff.
 
 ## 🧪 At Least 3 Test Cases
