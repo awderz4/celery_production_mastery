@@ -1,50 +1,29 @@
-﻿import time
-import random
+import time
 import logging
 from celery import shared_task
 
 logger = logging.getLogger(__name__)
 
-# Simulated external API that fails 80% of the time
-def call_flaky_api():
-    if random.random() < 0.8:
-        raise ConnectionError("503 Service Unavailable")
-    return {"status": "success"}
+@shared_task(bind=True)
+def send_email(self, email_address: str):
+    """
+    Lightweight, fast task.
+    In a real app, this sends an email via an external API.
+    """
+    logger.info(f"📧 Sending email to {email_address}...")
+    time.sleep(0.5)  # Fast task
+    logger.info(f"📧 Email sent to {email_address}!")
+    return {"status": "sent", "to": email_address}
 
-@shared_task(bind=True, default_retry_delay=0, max_retries=None)
-def flaky_task_no_limits(self):
+@shared_task(bind=True)
+def process_csv(self, file_id: int):
     """
-    BAD PRACTICE: No max_retries, no backoff.
-    Will hammer the API infinitely as fast as the worker can run it.
+    Heavy, CPU-bound task.
+    In a real app, this parses a 100MB CSV file.
     """
-    logger.info(f"Task {self.request.id} attempting API call...")
-    try:
-        call_flaky_api()
-        logger.info(f"Task {self.request.id} succeeded!")
-    except Exception as exc:
-        logger.warning(f"Task {self.request.id} failed, retrying immediately!")
-        # Retries with countdown=0 by default
-        raise self.retry(exc=exc)
-
-@shared_task(
-    bind=True,
-    max_retries=5,
-    acks_late=True
-)
-def flaky_task_with_jitter(self):
-    """
-    GOOD PRACTICE: Exponential backoff + Jitter
-    """
-    logger.info(f"Task {self.request.id} attempting API call (Retry {self.request.retries})...")
-    try:
-        call_flaky_api()
-        logger.info(f"Task {self.request.id} succeeded!")
-    except Exception as exc:
-        # Exponential backoff: 2s, 4s, 8s, 16s...
-        base_delay = 2 ** self.request.retries
-        # Jitter: Add up to 30% randomness to prevent thundering herd
-        jitter = random.uniform(0, base_delay * 0.3)
-        delay = int(base_delay + jitter)
-        
-        logger.warning(f"Task {self.request.id} failed. Retrying in {delay}s...")
-        raise self.retry(exc=exc, countdown=delay)
+    logger.info(f"💾 Abstracting 100MB CSV {file_id}...")
+    for i in range(10):
+        time.sleep(2)  # Takes 20 seconds total
+        logger.info(f"💾 CSV {file_id} - {i*10}% parsed")
+    logger.info(f"💾 CSV {file_id} parsing complete.")
+    return {"status": "parsed", "file_id": file_id}
