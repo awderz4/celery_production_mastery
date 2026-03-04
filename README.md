@@ -1,130 +1,117 @@
-# Module 4: Retry Engineering & Storm Prevention
+# Module 5: Memory Behavior & Large Task Volumnes
 
 ## 🎯 Learning Objective
-Understand how blindly retrying tasks can destroy your infrastructure, and learn how to implement exponential backoff with jitter to safely handle failures.
+Understand how Celery worker memory behaves during high-volume processing, why long-running Python processes leak memory, and how to configure hard safety limits to prevent Out-Of-Memory (OOM) crashes.
 
 ## 📊 Theory Slides Content
-- **The Retry Storm**: When an external API goes down, 10,000 tasks might fail at once. If they all retry instantly, your workers spend 100% of their CPU hammering a broken API, preventing any other work from happening.
-- **Exponential Backoff**: Increasing the delay between retries exponentially (e.g., 2s, 4s, 8s, 16s) to give the failing service time to recover.
-- **The Thundering Herd**: If 10,000 tasks fail at exactly `T=0` and have a 10s backoff, they will ALL retry at exactly `T=10`. This creates massive spikes in load that bring down recovering services.
-- **Jitter**: Adding randomness (e.g., ±20%) to the backoff delay so tasks retry at slightly different times, smoothing out the load curve.
-- **Dead Letters**: When `max_retries` is exhausted, the task throws an exception and enters the `FAILURE` state. Production systems should catch this and route the payload to a separate queue for manual inspection.
+- **The Python Memory Problem**: Python's garbage collector isn't perfect. Background workers that process tens of thousands of tasks (like image resizing, large ORM querysets, or pandas dataframes) will slowly leak memory over hours or days.
+- **Copy-On-Write (CoW)**: Celery's prefork pool uses CoW. When the master forks children, they share the parent's memory. As children write data, they get their own copies of memory pages, increasing total RAM usage.
+- **OOMKilled**: If a Kubernetes pod or Docker container exceeds its RAM limit, the OS kernel forcefully terminates it (`SIGKILL`). Any tasks running at that exact microsecond are aborted.
+- **Recycling Workers**: The only guaranteed way to fix Python memory leaks in Celery is to gracefully kill and replace worker processes *before* they crash.
+- **`max_tasks_per_child`**: Tells Celery to kill a worker process and spawn a fresh one after it completes N tasks.
+- **`max_memory_per_child`**: Tells Celery to kill a worker process if its Resident Set Size (RSS) exceeds X kilobytes.
 
 ## 🧠 Deep Dive Instructor Notes
-It's tempting for developers to write `except Exception: raise self.retry()`. This is a catastrophic anti-pattern. If the database crashes, every single task in the queue will instantly fail, instantly retry, and enter an infinite loop of zero-second retries that pins the CPU and floods Redis.
-Always set `max_retries` in the task decorator. Always calculate a `countdown` dynamically using the task's current retry attempt count (`self.request.retries`). Adding `random.uniform()` to that delay is the hallmark of a resilient, senior-level distributed system.
+Memory leaks are the #1 silent killer of Celery deployments. You might deploy on Monday, everything looks fine, but by Friday the workers are consuming 4GB of RAM and getting OOMKilled by Kubernetes. If tasks aren't using `acks_late=True` when the OOMKill happens, those tasks are lost forever.
+Never assume your tasks don't leak memory. Always set `max_tasks_per_child` (e.g., 200). For unpredictable workloads (like generating giant PDF reports), combine it with `max_memory_per_child` as a hard safety net so the worker process recycles itself gracefully *after* finishing its current task, rather than letting the OS kill it mid-task.
 
 ## 💻 Code Implementation
 **Path:** `demo/tasks.py`
 ```python
 import time
-import random
 import logging
 from celery import shared_task
 
 logger = logging.getLogger(__name__)
 
-def call_flaky_api():
-    if random.random() < 0.8:
-        raise ConnectionError("503 Service Unavailable")
-    return {"status": "success"}
+# ARTIFICIAL MEMORY LEAK
+_leaked_memory = []
 
-# BAD EXAMPLE
 @shared_task(bind=True)
-def flaky_task_no_limits(self):
-    try:
-        call_flaky_api()
-    except Exception as exc:
-        raise self.retry(exc=exc) # Infinite immediate retries
-
-# GOOD EXAMPLE
-@shared_task(bind=True, max_retries=5, acks_late=True)
-def flaky_task_with_jitter(self):
-    try:
-        call_flaky_api()
-    except Exception as exc:
-        base_delay = 2 ** self.request.retries
-        jitter = random.uniform(0, base_delay * 0.3)
-        delay = int(base_delay + jitter)
-        raise self.retry(exc=exc, countdown=delay)
+def leaky_task(self, iteration: int):
+    global _leaked_memory
+    # Append 1MB of string data to the global list
+    _leaked_memory.append("A" * 1024 * 1024)
+    if iteration % 50 == 0:
+        logger.info(f"Task {iteration} executed. Leaked memory size: {len(_leaked_memory)} MB")
+    return {"iteration": iteration, "leaked_mb": len(_leaked_memory)}
 ```
 
-**Path:** `scripts/simulate_storm.py`
-```python
-import sys
-
-def simulate_retry_storm():
-    from demo.tasks import flaky_task_no_limits, flaky_task_with_jitter
-    mode = sys.argv[1] if len(sys.argv) > 1 else 'bad'
-    if mode == 'bad':
-        for _ in range(100): flaky_task_no_limits.delay()
-    else:
-        for _ in range(100): flaky_task_with_jitter.delay()
-
-if __name__ == "__main__":
-    simulate_retry_storm()
+**Path:** `scripts/memory_monitor.sh`
+```bash
+#!/bin/bash
+while true; do
+  docker-compose exec -T worker bash -c "ps -eo pid,rss,cmd --sort=-rss | grep celery | head -n 3"
+  echo "----------------------------------------"
+  sleep 2
+done
 ```
 
 ## 🐳 Docker Commands to Run
 ```bash
-# Start Docker
-make up
+# Bad configuration (No memory limits)
+docker-compose run worker celery -A core worker -c 1 --loglevel=info
 
-# Run BAD simulation
-docker-compose run web uv run python manage.py shell -c "from scripts.simulate_storm import simulate_retry_storm; import sys; sys.argv=['', 'bad']; simulate_retry_storm()"
+# Good configuration (Process recycles after 50 tasks)
+docker-compose run worker celery -A core worker -c 1 --loglevel=info --max-tasks-per-child=50
 
-# Run GOOD simulation
-docker-compose run web uv run python manage.py shell -c "from scripts.simulate_storm import simulate_retry_storm; import sys; sys.argv=['', 'good']; simulate_retry_storm()"
+# Absolute Safety (Process recycles if it hits 400MB)
+docker-compose run worker celery -A core worker -c 1 --loglevel=info --max-memory-per-child=400000
 ```
 
 ## 🔬 Hands-On Lab Steps
-1. Make sure your environment is running and tail the worker logs (`make logs`).
-2. Notice the `flaky_task_no_limits` has no `max_retries` and no `countdown`.
-3. Run the bad simulation: `sys.argv=['', 'bad']; simulate_retry_storm()`
-4. Watch the terminal explode. 100 tasks instantly enter an incredibly fast, noisy retry loop. You have successfully created a self-inflicted DDoS attack.
-5. Stop the worker (`make down`), flush Redis (`docker-compose exec redis redis-cli FLUSHALL`) to clear the infinite loop.
-6. Start the environment again.
-7. Run the good simulation: `sys.argv=['', 'good']; simulate_retry_storm()`
-8. Observe the logs. It's calm. Tasks fail, but instead of immediately retrying, they sleep for 1s, then 2.1s, then 4.5s... giving the API time to recover. The load is spread out.
+1. Make sure your environment is running: `make up`
+2. Open a terminal and start the memory monitor: `bash scripts/memory_monitor.sh`
+3. Notice the base memory of the worker process (usually ~70-90MB).
+4. Run the flood script to enqueue 1,000 leaky tasks:
+   `docker-compose run web uv run python manage.py shell -c "from scripts.flood_tasks import flood_tasks; flood_tasks()"`
+5. Watch the memory monitor as the bad worker configuration consumes hundreds of megabytes of RAM.
+6. Stop the worker (`make down`).
+7. Start a worker configured with limits:
+   `docker-compose run worker celery -A core worker -c 1 --loglevel=info --max-tasks-per-child=50`
+8. Re-run the flood script. Watch the memory monitor. When the child process hits 50 executions, it dies, releasing all RAM, and a fresh 70MB process takes its place. The memory curve looks like a sawtooth instead of a cliff.
 
 ## 🧪 At Least 3 Test Cases
-1. **Random Failure Test**: Using `flaky_task_with_jitter`, verify that it occasionally succeeds by reading the `[INFO]` log success message.
-2. **Backoff Math Validation**: Observe the logged retry delays (e.g., `Retrying in 2s...`, `Retrying in 4s...`). Ensure they increase.
-3. **Max Retries Threshold**: Submit a task to an API that *never* recovers (e.g. 100% failure rate). Ensure the task transitions to `FAILURE` after exactly 5 retries.
+1. **Unbounded Leak**: Run 200 tasks with no limits. Verify the single worker process's RSS exceeds 200MB.
+2. **Task Count Recycling**: Run 200 tasks with `--max-tasks-per-child=50`. Verify the worker PID changes exactly 4 times during the run, and memory never exceeds ~130MB.
+3. **Memory Threshold Recycling**: Run `--max-memory-per-child=100000` (100MB). Watch the PID change as soon as the leaked memory pushes the process over 100MB.
 
 ## 💥 1 Failure Simulation Scenario
-**1000 Failing Tasks**
-If we simulate a full external API outage and submit 1000 tasks using `flaky_task_no_limits`, the queue length in Redis will spike immediately. But worse, the worker's CPU utilization will spike to 100%, and the networking layer will be saturated making outbound requests that just instantly fail. Other queues sharing the worker infrastructure will completely stall out.
+**Triggering an OOM-like crash**
+Run the worker inside a Docker container with a hard memory limit of 150MB (`docker run --memory 150m ...`), with no Celery recycling config. Submit 500 leaky tasks. Watch Docker silently `SIGKILL` the container when it hits 150MB. If `acks_late` is off, the specific task executing at the moment of death drops into the void.
 
 ## 📝 Expected Logs / Terminal Output
-**Bad Pattern (Storm)**
+**Memory Monitor (Sawtooth pattern with max_tasks_per_child)**
 ```text
-[WARNING/ForkPoolWorker-1] Task flaky_task_no_limits[abc] failed, retrying immediately!
-[WARNING/ForkPoolWorker-2] Task flaky_task_no_limits[xyz] failed, retrying immediately!
-[WARNING/ForkPoolWorker-1] Task flaky_task_no_limits[abc] failed, retrying immediately!
-... (1000s of lines per second)
-```
-
-**Good Pattern (Jitter)**
-```text
-[WARNING/ForkPoolWorker-1] Task flaky_task_with_jitter[abc] failed. Retrying in 1s...
-[WARNING/ForkPoolWorker-2] Task flaky_task_with_jitter[xyz] failed. Retrying in 1s...
-... (Silence for a second) ...
-[WARNING/ForkPoolWorker-1] Task flaky_task_with_jitter[abc] failed. Retrying in 2s...
-[WARNING/ForkPoolWorker-2] Task flaky_task_with_jitter[xyz] failed. Retrying in 3s... (Jitter spread them apart)
+  PID   RSS CMD
+    1 70432 [celeryd: celery@worker:MainProcess]
+   10 95112 [celeryd: celery@worker:ForkPoolWorker-1]
+----------------------------------------
+... (after 40 tasks)
+  PID   RSS CMD
+    1 70432 [celeryd: celery@worker:MainProcess]
+   10 135400 [celeryd: celery@worker:ForkPoolWorker-1]   <-- High RAM
+----------------------------------------
+... (after 50 tasks, process recycles!)
+  PID   RSS CMD
+   42 75100 [celeryd: celery@worker:ForkPoolWorker-2]    <-- New PID, Fresh RAM!
+    1 70432 [celeryd: celery@worker:MainProcess]
 ```
 
 ## 🔍 Explanation of WHY behavior happens
-A `raise self.retry()` without a `countdown` puts the task immediately back at the head of the queue (technically, it just schedules it for `now`). If 100 tasks are failing, the worker will dequeue them, fail them, and enqueue them as fast as Python can execute, creating an infinite loop that pushes CPU up to 100% and crashes the broker due to log volume and network interrupts.
+Python's memory management uses reference counting. Often, ORMs like Django stash objects in request-local caches, or variables get trapped in closure scopes. Furthermore, memory fragmentation in long-running processes means the OS doesn't always get RAM back immediately when Python `del`s an object. By telling Celery to recycle the OS-level process (`max_tasks` or `max_memory`), the Linux kernel aggressively reclaims 100% of the leaked RAM.
 
 ## ⚠️ Production Risk Explanation
-Retries can destroy your system. An external API being slow is manageable. Your own Celery cluster spinning out of control and DDOS-ing your internal network because of zero-delay infinite retries is a catastrophic, self-inflicted, business-halting incident.
+Without worker recycling, every busy Celery worker will eventually run out of memory. When this happens in Kubernetes, the pod gets `OOMKilled`. If it happens frequently, Kubernetes places the pod into `CrashLoopBackOff`, effectively taking your workers completely offline and causing the queue to infinitely backlog.
 
 ## 🛠️ Production-Grade Fix
-Never omit `max_retries`. Never rely on the default retry delay. Always calculate an exponential backoff, and explicitly add random jitter to it.
+Add these directly to your `settings.py` so you never forget to pass them as CLI flags:
+```python
+CELERYD_MAX_TASKS_PER_CHILD = 200        # Recycle process every 200 tasks
+CELERYD_MAX_MEMORY_PER_CHILD = 400000    # Hard limit of 400MB per worker process
+```
 
 ## ✅ Real-World Checklist
-- [x] Every task uses `max_retries=X` (typically 3 to 5).
-- [x] Every task calculates a `countdown` before raising `self.retry`.
-- [x] Every `countdown` incorporates `random.uniform()` jitter.
-- [x] The `on_failure` handler or dead-letter queue catches exhausted retries.
+- [x] Total Pod/Container memory limit is at least 2x the sum of all worker memory limits.
+- [x] `max_tasks_per_child` is always set (adjust lower for memory-heavy tasks, higher for fast tasks).
+- [x] Alerting is configured if queue length spikes, detecting silent `CrashLoopBackOff` failures.
