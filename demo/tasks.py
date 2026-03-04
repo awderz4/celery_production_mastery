@@ -1,50 +1,25 @@
-﻿import time
-import random
+import time
 import logging
 from celery import shared_task
 
 logger = logging.getLogger(__name__)
 
-# Simulated external API that fails 80% of the time
-def call_flaky_api():
-    if random.random() < 0.8:
-        raise ConnectionError("503 Service Unavailable")
-    return {"status": "success"}
+# ARTIFICIAL MEMORY LEAK
+# In production, this happens when using global variables, caching ORM objects
+# without clearing them, or using libraries that leak C-level memory (like some image processors).
+_leaked_memory = []
 
-@shared_task(bind=True, default_retry_delay=0, max_retries=None)
-def flaky_task_no_limits(self):
+@shared_task(bind=True)
+def leaky_task(self, iteration: int):
     """
-    BAD PRACTICE: No max_retries, no backoff.
-    Will hammer the API infinitely as fast as the worker can run it.
+    Simulates a task that leaks ~1MB of memory per execution.
     """
-    logger.info(f"Task {self.request.id} attempting API call...")
-    try:
-        call_flaky_api()
-        logger.info(f"Task {self.request.id} succeeded!")
-    except Exception as exc:
-        logger.warning(f"Task {self.request.id} failed, retrying immediately!")
-        # Retries with countdown=0 by default
-        raise self.retry(exc=exc)
-
-@shared_task(
-    bind=True,
-    max_retries=5,
-    acks_late=True
-)
-def flaky_task_with_jitter(self):
-    """
-    GOOD PRACTICE: Exponential backoff + Jitter
-    """
-    logger.info(f"Task {self.request.id} attempting API call (Retry {self.request.retries})...")
-    try:
-        call_flaky_api()
-        logger.info(f"Task {self.request.id} succeeded!")
-    except Exception as exc:
-        # Exponential backoff: 2s, 4s, 8s, 16s...
-        base_delay = 2 ** self.request.retries
-        # Jitter: Add up to 30% randomness to prevent thundering herd
-        jitter = random.uniform(0, base_delay * 0.3)
-        delay = int(base_delay + jitter)
+    global _leaked_memory
+    
+    # Append 1MB of string data to the global list
+    _leaked_memory.append("A" * 1024 * 1024)
+    
+    if iteration % 50 == 0:
+        logger.info(f"Task {iteration} executed. Leaked memory size: {len(_leaked_memory)} MB")
         
-        logger.warning(f"Task {self.request.id} failed. Retrying in {delay}s...")
-        raise self.retry(exc=exc, countdown=delay)
+    return {"iteration": iteration, "leaked_mb": len(_leaked_memory)}
