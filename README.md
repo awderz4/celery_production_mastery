@@ -80,7 +80,7 @@ if __name__ == "__main__":
 make migrate
 
 # Run the duplication script
-docker-compose run web uv run python manage.py shell -c "from scripts.force_duplicate import force_duplicate_execution; force_duplicate_execution()"
+docker compose run web uv run python manage.py shell -c "from scripts.force_duplicate import force_duplicate_execution; force_duplicate_execution()"
 ```
 
 ## 🔬 Hands-On Lab Steps
@@ -89,7 +89,7 @@ docker-compose run web uv run python manage.py shell -c "from scripts.force_dupl
 3. Bring everything up: `make up`
 4. Tail worker logs: `make logs`
 5. Note how we simulate duplicate task execution in `scripts/force_duplicate.py`. If visibility timeout failed or the network dropped, the task gets re-queued and a second worker picks it up.
-6. Run the script: `docker-compose run web uv run python manage.py shell -c "from scripts.force_duplicate import force_duplicate_execution; force_duplicate_execution()"`
+6. Run the script: `docker compose run web uv run python manage.py shell -c "from scripts.force_duplicate import force_duplicate_execution; force_duplicate_execution()"`
 7. Look at the logs. Worker 1 will pick up the first task. Worker 2 will pick up the second task and immediately log **"already processed. Skipping."** safely exiting.
 
 ## 🧪 At Least 3 Test Cases
