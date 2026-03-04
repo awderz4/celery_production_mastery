@@ -68,20 +68,20 @@ def simulate_starvation():
 ## 🐳 Docker Commands to Run
 ```bash
 # Bad System (1 Worker, listening to ALL queues)
-docker compose run worker celery -A core worker -c 2 -Q default,notifications,imports --loglevel=info
+docker compose run worker uv run celery -A core worker -c 2 -Q default,notifications,imports --loglevel=info
 
 # Good System (Dedicated Workers)
 # Terminal 1 (Imports)
-docker compose run worker celery -A core worker -c 1 -Q imports --loglevel=info
+docker compose run worker uv run celery -A core worker -c 1 -Q imports --loglevel=info
 
 # Terminal 2 (Emails)
-docker compose run worker celery -A core worker -c 2 -Q notifications --loglevel=info
+docker compose run worker uv run celery -A core worker -c 2 -Q notifications --loglevel=info
 ```
 
 ## 🔬 Hands-On Lab Steps
 1. Bring the system up, but stop the default worker: `make up; docker compose stop worker`.
 2. Start the "Bad System" worker (it listens to all queues but only has concurrency 2).
-   `docker compose run worker celery -A core worker -c 2 -Q default,notifications,imports --loglevel=info`
+   `docker compose run worker uv run celery -A core worker -c 2 -Q default,notifications,imports --loglevel=info`
 3. In a Django shell, run the flood script:
    `docker compose run web uv run python manage.py shell -c "from scripts.queue_flood import simulate_starvation; simulate_starvation()"`
 4. **Observe Starvation:** The CSV tasks consume both worker slots. The email tasks arrive 5 seconds later but wait nearly 20+ seconds before they begin processing. A user waiting for a password reset is very unhappy!
